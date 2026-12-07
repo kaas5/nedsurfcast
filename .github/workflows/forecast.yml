@@ -1,0 +1,153 @@
+# Daily live forecast: download the newest GFS-Wave 00z run, correct it with the pinned model
+# (fcfg.FORECAST_MODEL at fcfg.FORECAST_MODEL_TIMESTAMP, checkpoints in git) and commit the JSON to this
+# repository (the branch the workflow runs on, normally main). No setup needed: it pushes with GITHUB_TOKEN.
+# The daily commit also keeps the schedule alive (GitHub disables scheduled workflows after 60 days without
+# repository activity).
+#
+# Output in PUBLISH_DIR (in git; predict.py itself writes to data/, which is ignored):
+#   forecast_latest.json                  the newest forecast
+#   archive/forecast_YYYYMMDD_00z.json    the last ARCHIVE_DAYS days (older files are deleted, but stay in
+#                                         the git history)
+#   archive/index.json                    list of the archived files, newest first
+# A web page can read them from https://raw.githubusercontent.com/<owner>/<repo>/main/forecasts/...
+#
+# If any step fails nothing is committed: the previous forecast stays and GitHub emails you.
+
+name: forecast
+
+on:
+  schedule:                      # UTC; the 00z run is complete around 03:30
+    - cron: "40 4 * * *"
+    - cron: "30 6 * * *"         # retries if NOAA or GitHub is late; skipped when already committed
+    - cron: "30 9 * * *"
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Issue time YYYYMMDDHH (empty: the newest complete 00z run). Always recommits."
+        required: false
+        default: ""
+
+concurrency:
+  group: forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: write                # push the forecast commit
+
+env:
+  PUBLISH_DIR: forecasts
+  ARCHIVE_DAYS: 30
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install ecCodes (C library for cfgrib; the Linux eccodes wheel does not include it)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libeccodes-dev
+
+      - name: Install Python and the forecast dependencies
+        run: uv sync --extra forecast --frozen       # CPU build of torch on Linux (pyproject: tool.uv.sources)
+
+      - name: Decide the issue time; skip if it is already committed
+        id: issue
+        env:
+          INPUT_ISSUE: ${{ github.event.inputs.issue }}
+        run: |
+          if [ -n "$INPUT_ISSUE" ]; then
+            issue="$INPUT_ISSUE"; force=1
+          else
+            issue=$(uv run --frozen --extra forecast python -c \
+              "from nedsurfcast.download.gfs import latest_issue; print(f'{latest_issue():%Y%m%d%H}')")
+            force=0
+          fi
+          published=""
+          if [ -f "$PUBLISH_DIR/forecast_latest.json" ]; then
+            published=$(jq -r '.issue_time' "$PUBLISH_DIR/forecast_latest.json" | tr -d 'TZ:-' | cut -c1-10)
+          fi
+          echo "newest run $issue, committed $published"
+          echo "issue=$issue" >> "$GITHUB_OUTPUT"
+          if [ "$force" = 0 ] && [ "$issue" = "$published" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            echo "Forecast of $issue is already committed: nothing to do" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download GFS-Wave and run the forecast
+        if: steps.issue.outputs.skip == '0'
+        run: uv run --frozen --extra forecast python -m nedsurfcast.forecast.predict --issue ${{ steps.issue.outputs.issue }}
+
+      - name: Check the forecast before committing
+        if: steps.issue.outputs.skip == '0'
+        env:
+          ISSUE: ${{ steps.issue.outputs.issue }}
+        run: |
+          uv run --frozen --extra forecast python - <<'EOF'
+          import datetime as dt, json, math, os
+          from nedsurfcast.forecast import config as fcfg
+
+          issue = dt.datetime.strptime(os.environ["ISSUE"], "%Y%m%d%H")
+          path = fcfg.FORECAST_OUTPUT_DIR / f"forecast_{issue:%Y%m%d}_{issue:%H}z.json"
+          f = json.loads(path.read_text(encoding="utf8"))
+          problems = []
+          if f["issue_time"] != f"{issue:%Y-%m-%dT%H:%MZ}":
+              problems.append(f"issue_time {f['issue_time']}")
+          if f["model_timestamp"] != fcfg.FORECAST_MODEL_TIMESTAMP:
+              problems.append(f"model {f['model']} {f['model_timestamp']}, expected {fcfg.FORECAST_MODEL_TIMESTAMP}")
+          if len(f["stations"]) != len(fcfg.RWS_SPECTRA_STATIONS):
+              problems.append(f"{len(f['stations'])} stations, expected {len(fcfg.RWS_SPECTRA_STATIONS)}")
+          for st in f["stations"]:
+              leads = [p["lead_hours"] for p in st["forecast"]]
+              if leads != fcfg.GFSWAVE_LEAD_HOURS:
+                  problems.append(f"{st['id']}: lead times {leads}")
+              for p in st["forecast"]:
+                  for kind in ("corrected", "gfs"):
+                      hm0 = p[kind]["hm0"]["total"]
+                      if hm0 is None or not math.isfinite(hm0) or not 0 <= hm0 < 20:
+                          problems.append(f"{st['id']} +{p['lead_hours']}h {kind}: Hm0 {hm0}")
+          if problems:
+              raise SystemExit("forecast not committed:\n  " + "\n  ".join(problems[:20]))
+          print(f"{path.name}: {len(f['stations'])} stations x {len(fcfg.GFSWAVE_LEAD_HOURS)} lead times, ok")
+          EOF
+
+      - name: Commit the forecast
+        if: steps.issue.outputs.skip == '0'
+        env:
+          ISSUE: ${{ steps.issue.outputs.issue }}
+        run: |
+          src=data/processed/forecast/forecasts
+          name="forecast_${ISSUE:0:8}_${ISSUE:8:2}z.json"
+          mkdir -p "$PUBLISH_DIR/archive"
+          cp "$src/$name" "$PUBLISH_DIR/archive/"
+          cp "$src/forecast_latest.json" "$PUBLISH_DIR/forecast_latest.json"
+          # keep the last ARCHIVE_DAYS days (by the date in the file name)
+          cutoff=$(date -u -d "$ARCHIVE_DAYS days ago" +%Y%m%d)
+          for file in "$PUBLISH_DIR"/archive/forecast_*.json; do
+            day=$(basename "$file" | cut -d_ -f2)
+            if [ "$day" -lt "$cutoff" ]; then rm "$file"; fi
+          done
+          (cd "$PUBLISH_DIR/archive" && ls -1 forecast_*.json | sort -r | jq -R . | jq -s '{files: .}' > index.json)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A "$PUBLISH_DIR"
+          if git diff --cached --quiet; then
+            echo "no change"; exit 0
+          fi
+          git commit -q -m "forecast ${ISSUE:0:8} ${ISSUE:8:2}z"
+          # someone may have pushed during the run: rebase onto it (only PUBLISH_DIR changed here)
+          for attempt in 1 2 3; do
+            git pull -q --rebase origin "$GITHUB_REF_NAME" && git push -q origin "HEAD:$GITHUB_REF_NAME" && break
+            if [ "$attempt" = 3 ]; then echo "push failed"; exit 1; fi
+            sleep 10
+          done
+          echo "Committed $PUBLISH_DIR/archive/$name and forecast_latest.json" >> "$GITHUB_STEP_SUMMARY"

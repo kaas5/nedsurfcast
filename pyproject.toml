@@ -7,22 +7,31 @@ authors = [
     { email = "" }
 ]
 requires-python = "==3.10.21"
-dependencies = [
+dependencies = [                       # needed by everything
+    "numpy<2.0",
+    "pandas>=2.3.3",
+    "scipy>=1.15.3",
+    "xarray>=2025.6.1",
+]
+
+[project.optional-dependencies]
+# live forecasts only (download/gfs.py --live, forecast/predict.py): uv sync --extra forecast
+forecast = [
+    "cfgrib>=0.9.15.1",                # GRIB files via eccodes: the Windows wheel bundles the C library, on Linux install it (apt: libeccodes-dev)
+    "netcdf4>=1.7.3",                  # forecast/static/forecast_static.nc
+    "requests>=2.34.2",
+    "scikit-learn>=1.7.2",
+    "torch==1.13.1",
+]
+# downloading the archives, preprocessing and training: uv sync --extra train
+train = [
+    "nedsurfcast[forecast]",
     "cdsapi>=0.7.7",
-    "cfgrib>=0.9.15.1",
     "copernicusmarine>=2.3.0",
     "dask>=2026.8.0",
     "h5py>=3.16.0",
     "matplotlib>=3.10.9",
-    "netcdf4>=1.7.3",
-    "numpy<2.0",
-    "pandas>=2.3.3",
-    "requests>=2.34.2",
     "rws-ddlpy>=0.10.0",
-    "scikit-learn>=1.7.2",
-    "scipy>=1.15.3",
-    "torch==1.13.1",
-    "xarray>=2025.6.1",
     "zarr<3",
 ]
 
@@ -35,15 +44,22 @@ build-backend = "uv_build"
 
 [tool.uv]
 required-environments = [
-    "sys_platform == 'win32' and platform_machine == 'AMD64'"
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",   # GitHub Actions
 ]
 
 [tool.uv.sources]
 torch = [
-    { index="pytorch", marker = "sys_platform == 'win32' and platform_machine == 'AMD64'"}
+    { index = "pytorch", marker = "sys_platform == 'win32' and platform_machine == 'AMD64'" },
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },   # CPU wheel, ~200 MB instead of ~900 MB with CUDA
 ]
 
 [[tool.uv.index]]
 name = "pytorch"
 url = "https://download.pytorch.org/whl/cu116"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
 explicit = true
