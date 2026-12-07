@@ -24,7 +24,8 @@ model is fcfg.FORECAST_MODEL at the pinned fcfg.FORECAST_MODEL_TIMESTAMP (its ch
 Output (fcfg.FORECAST_OUTPUT_DIR/forecast_YYYYMMDD_HHz.json and forecast_latest.json):
     issue_time, model, model_timestamp, created, freq (Hz), units, period_bands (Hz), stations: list of
         id, name, lat, lon, evaluated (False for fcfg.TRAIN_ONLY_STATIONS: trained on, never tested)
-        forecast: per lead time  lead_hours, valid_time, and for "corrected" (model) and "gfs" (the rebuilt
+        forecast: per lead time  lead_hours, valid_time, wind (GFS 10 m wind at the station: speed m/s, dir
+            degree coming from; u and v bilinear over the sea corners, as the model input), and for "corrected" (model) and "gfs" (the rebuilt
             GFS spectrum, uncorrected):
                 energy      m2/Hz per frequency bin
                 direction   deg (coming from), energy-weighted mean per bin; null in empty bins
@@ -48,13 +49,13 @@ import xarray as xr
 from nedsurfcast.common.partition import partition_spectrum, synthesize_spectrum
 from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.checkpoints import load_model
-from nedsurfcast.forecast.load_data import PERIOD_BANDS, corrected_spectrum, features, history_pairs_from
+from nedsurfcast.forecast.load_data import PERIOD_BANDS, _wind_from, corrected_spectrum, features, history_pairs_from
 from nedsurfcast.forecast.preprocess import (_spectra_from_parts, extract_gfs_cells, gfs_parts, load,
                                              load_forecast_static, spectrum_freqs, station_cells)
 from nedsurfcast.forecast.scoring import band_hm0
 
 PREVIOUS_LEADS = list(range(0, 24, 3))     # of the previous day's run (download.gfs.LIVE_PREVIOUS_LEADS)
-DECIMALS = dict(energy=5, direction=1, hm0=3, partition=4)
+DECIMALS = dict(energy=5, direction=1, hm0=3, partition=4, wind_speed=1, wind_dir=0)
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +229,14 @@ def spectrum_summary(energy: np.ndarray, direction: np.ndarray, f: np.ndarray, s
             "partitions": [dict(zip(keys, _round([p[k] for k in keys], DECIMALS["partition"]))) for p in parts]}
 
 
+def wind_summary(data: dict) -> list[dict]:
+    """Per row of data["meta"]: the GFS 10 m wind at the station {speed (m/s), dir (deg, coming from)}, as the
+    model gets it (load_data._wind_from: u and v bilinear over the sea corners, then speed and direction)."""
+    wind_dir, speed = _wind_from(data)
+    return [{"speed": s, "dir": d % 360 if d is not None else None}
+            for s, d in zip(_round(speed, DECIMALS["wind_speed"]), _round(wind_dir, DECIMALS["wind_dir"]))]
+
+
 def forecast(issue: dt.datetime, model_name: str = None, run_dir: Path = None, nowcast_dir: Path = None) -> dict:
     """Corrected spectra of run `issue` at every station and lead time -> the JSON structure (module docstring)."""
     model_name = model_name or fcfg.FORECAST_MODEL
@@ -240,10 +249,12 @@ def forecast(issue: dt.datetime, model_name: str = None, run_dir: Path = None, n
         raise ValueError("the model was trained on other frequency bins")
     energy, direction = corrected_spectrum(data, model.predict(features(data, model.feature_set)))
     m = data["meta"]
+    wind = wind_summary(data)
     out = {"issue_time": f"{issue:%Y-%m-%dT%H:%MZ}", "model": model.name, "model_timestamp": model.timestamp,
            "created": f"{dt.datetime.now(dt.timezone.utc):%Y-%m-%dT%H:%MZ}", "freq": _round(f, 4),
            "units": {"energy": "m2/Hz", "direction": "degree, coming from", "hm0": "m", "hs": "m", "tp": "s",
-                     "fp": "Hz", "dir": "degree, coming from", "f_lo": "Hz", "f_hi": "Hz"},
+                     "fp": "Hz", "dir": "degree, coming from", "f_lo": "Hz", "f_hi": "Hz",
+                     "wind_speed": "m/s", "wind_dir": "degree, coming from"},
            "period_bands": {band: [lo, hi] for band, (lo, hi) in PERIOD_BANDS.items()}, "stations": []}
     for k, name in enumerate(stations["names"]):
         rows = np.flatnonzero(m["station"].to_numpy() == name)
@@ -253,6 +264,7 @@ def forecast(issue: dt.datetime, model_name: str = None, run_dir: Path = None, n
             "evaluated": name not in fcfg.TRAIN_ONLY_STATIONS,
             "forecast": [{"lead_hours": int(m["lead_hours"].iat[r]),
                           "valid_time": f"{issue + dt.timedelta(hours=int(m['lead_hours'].iat[r])):%Y-%m-%dT%H:%MZ}",
+                          "wind": wind[r],
                           "corrected": spectrum_summary(energy[r], direction[r], f),
                           "gfs": spectrum_summary(data["gfs_energy"][r], data["gfs_direction"][r], f)}
                          for r in rows]})

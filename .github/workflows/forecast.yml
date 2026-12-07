@@ -110,6 +110,9 @@ jobs:
               if leads != fcfg.GFSWAVE_LEAD_HOURS:
                   problems.append(f"{st['id']}: lead times {leads}")
               for p in st["forecast"]:
+                  w = p["wind"]
+                  if w["speed"] is None or w["dir"] is None or not 0 <= w["speed"] < 60:
+                      problems.append(f"{st['id']} +{p['lead_hours']}h: wind {w}")
                   for kind in ("corrected", "gfs"):
                       hm0 = p[kind]["hm0"]["total"]
                       if hm0 is None or not math.isfinite(hm0) or not 0 <= hm0 < 20:

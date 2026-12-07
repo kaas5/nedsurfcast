@@ -37,7 +37,7 @@ import pandas as pd
 from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.load_data import PERIOD_BANDS, corrected_spectrum, load_data
 from nedsurfcast.forecast.models import MODELS, predict_folds
-from nedsurfcast.forecast.predict import _round, spectrum_summary
+from nedsurfcast.forecast.predict import _round, spectrum_summary, wind_summary
 from nedsurfcast.forecast.preprocess import load
 from nedsurfcast.forecast.scoring import EVAL_MIN_LEAD, band_hm0, station_group_folds
 
@@ -80,6 +80,7 @@ def case_json(data, corrected, spread, fold_of_row, case: pd.Series, category: s
     m = data["meta"]
     f = data["freq"]
     st = load("stations").load()
+    wind = wind_summary(data)
     name = case["station"]
     issue = pd.Timestamp(case["time"]).to_pydatetime()
     rows = np.flatnonzero((m["time"].to_numpy() == np.datetime64(case["time"])) & (m["station"].to_numpy() == name))
@@ -92,7 +93,8 @@ def case_json(data, corrected, spread, fold_of_row, case: pd.Series, category: s
                                                "station group and without these months",
         "created": f"{dt.datetime.now(dt.timezone.utc):%Y-%m-%dT%H:%MZ}", "freq": _round(f, 4),
         "units": {"energy": "m2/Hz", "direction": "degree, coming from", "hm0": "m", "hs": "m", "tp": "s",
-                  "fp": "Hz", "dir": "degree, coming from", "spread": "degree", "f_lo": "Hz", "f_hi": "Hz"},
+                  "fp": "Hz", "dir": "degree, coming from", "spread": "degree", "f_lo": "Hz", "f_hi": "Hz",
+                  "wind_speed": "m/s", "wind_dir": "degree, coming from"},
         "period_bands": {band: [lo, hi] for band, (lo, hi) in PERIOD_BANDS.items()},
         "case": {"category": category, "rank": rank, "station": name, "fold": fold_of_row[rows[0]],
                  "score": "skill_sqrt_e = 1 - RMSE(corrected sqrt E) / RMSE(GFS sqrt E) vs the buoy, "
@@ -103,6 +105,7 @@ def case_json(data, corrected, spread, fold_of_row, case: pd.Series, category: s
             "evaluated": name not in fcfg.TRAIN_ONLY_STATIONS,
             "forecast": [{"lead_hours": int(m["lead_hours"].iat[r]),
                           "valid_time": f"{issue + dt.timedelta(hours=int(m['lead_hours'].iat[r])):%Y-%m-%dT%H:%MZ}",
+                          "wind": wind[r],
                           "corrected": spectrum_summary(corrected[0][r], corrected[1][r], f),
                           "gfs": spectrum_summary(data["gfs_energy"][r], data["gfs_direction"][r], f),
                           "measured": spectrum_summary(data["buoy_energy"][r], data["buoy_direction"][r], f, spread[r])}
