@@ -15,7 +15,11 @@ Per station (preprocess section 2 and 6): the nearest sea cell gives the partiti
 (common.partition.synthesize_spectrum for the model input, preprocess._spectra_from_parts for the history,
 both stored as float32 like the zarr), HTSGW and wind are bilinear over the sea corners, peak period and
 direction nearest. load_data.history_pairs_from gives the same history pairs as in training. Location and
-fetch features come from the zarr group station_location (static per station).
+fetch features come from station_location (static per station).
+
+Stations, their GFS cells and station_location come from fcfg.FORECAST_STATIC_FILE (small, in git; written by
+preprocess.export_forecast_static), so no zarr is needed; without that file they are read from the zarr. The
+model is fcfg.FORECAST_MODEL at the pinned fcfg.FORECAST_MODEL_TIMESTAMP (its checkpoints are in git).
 
 Output (fcfg.FORECAST_OUTPUT_DIR/forecast_YYYYMMDD_HHz.json and forecast_latest.json):
     issue_time, model, model_timestamp, created, freq (Hz), units, period_bands (Hz), stations: list of
@@ -46,7 +50,7 @@ from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.checkpoints import load_model
 from nedsurfcast.forecast.load_data import PERIOD_BANDS, corrected_spectrum, features, history_pairs_from
 from nedsurfcast.forecast.preprocess import (_spectra_from_parts, extract_gfs_cells, gfs_parts, load,
-                                             spectrum_freqs, station_cells)
+                                             load_forecast_static, spectrum_freqs, station_cells)
 from nedsurfcast.forecast.scoring import band_hm0
 
 PREVIOUS_LEADS = list(range(0, 24, 3))     # of the previous day's run (download.gfs.LIVE_PREVIOUS_LEADS)
@@ -65,22 +69,50 @@ def _run_file(run_dir: Path, issue: dt.datetime) -> Path:
 
 
 def station_setup() -> dict:
-    """Stations of the dataset (fcfg.RWS_SPECTRA_STATIONS) with their nearest sea cell and bilinear corners."""
+    """Stations (fcfg.RWS_SPECTRA_STATIONS) with their nearest sea cell, bilinear sea corners and location table:
+    from the static file (fcfg.FORECAST_STATIC_FILE, preprocess.export_forecast_static), or, if it is missing,
+    from the zarr dataset (as the static file was made)."""
+    static = load_forecast_static()
+    out = {"names": [], "lat": [], "lon": [], "label": [], "nearest": [], "corners": [], "weights": []}
+    if static is not None:
+        st, loc = static
+        out["source"] = str(fcfg.FORECAST_STATIC_FILE)
+        for s in st["station"].values:
+            if s not in fcfg.RWS_SPECTRA_STATIONS:
+                continue
+            row = st.sel(station=s)
+            ok = np.isfinite(row["corner_weight"].values)
+            out["names"].append(str(s))
+            out["lat"].append(float(row["lat"]))
+            out["lon"].append(float(row["lon"]))
+            out["label"].append(str(row["station_name"].values))
+            out["nearest"].append((float(row["nearest_lat"]), float(row["nearest_lon"])))
+            out["corners"].append([(float(a), float(o)) for a, o in zip(row["corner_lat"].values[ok],
+                                                                        row["corner_lon"].values[ok])])
+            out["weights"].append(row["corner_weight"].values[ok])
+        missing = set(fcfg.RWS_SPECTRA_STATIONS) - set(out["names"])
+        if missing:
+            print(f"warning: stations {sorted(missing)} are not in {fcfg.FORECAST_STATIC_FILE.name}; "
+                  "python -m nedsurfcast.forecast.preprocess --forecast-static")
+        out["location"] = loc
+        return out
+
     st = load("stations").load()
     sea_mask = load("grid")["sea_mask"].load()
-    names = [s for s in st["station"].values if s in fcfg.RWS_SPECTRA_STATIONS]
-    out = {"names": names, "lat": [], "lon": [], "label": [], "nearest": [], "corners": [], "weights": []}
-    for s in names:
+    out["source"] = str(fcfg.PARTITION_ZARR)
+    for s in [s for s in st["station"].values if s in fcfg.RWS_SPECTRA_STATIONS]:
         lat, lon = float(st["lat"].sel(station=s)), float(st["lon"].sel(station=s))
         c = station_cells(sea_mask, lat, lon)
         stored = (float(st["nearest_lat"].sel(station=s)), float(st["nearest_lon"].sel(station=s)))
         assert np.allclose(c["nearest"], stored), f"{s}: nearest cell {c['nearest']} != dataset {stored}"
+        out["names"].append(str(s))
         out["lat"].append(lat)
         out["lon"].append(lon)
         out["label"].append(str(st["station_name"].sel(station=s).values))
         out["nearest"].append(stored)
         out["corners"].append(c["corners"] or [stored])
         out["weights"].append(c["weights"] if len(c["corners"]) else np.array([1.0]))
+    out["location"] = load("station_location").load()
     return out
 
 
@@ -168,7 +200,7 @@ def build_inputs(issue: dt.datetime, run_dir: Path = None, nowcast_dir: Path = N
     meta = pd.DataFrame({"time": np.full(len(il), t_issue), "station": np.array(names)[ist],
                          "lead_hours": leads[il]} | {v: a[il, ist] for v, a in bulk.items()})
     data = {"gfs_energy": gfs_e[il, ist].astype(float), "gfs_direction": gfs_d[il, ist].astype(float),
-            "freq": f, "index": (it, il, ist), "meta": meta}
+            "freq": f, "index": (it, il, ist), "meta": meta, "station_location": stations["location"]}
     data["history_pairs"] = history_pairs_from(e_all, d_all, np.array([np.datetime64(previous, "ns"), t_issue]),
                                                leads, e_nc, d_nc, nc_times, data["index"])
     return data
@@ -198,7 +230,9 @@ def spectrum_summary(energy: np.ndarray, direction: np.ndarray, f: np.ndarray, s
 
 def forecast(issue: dt.datetime, model_name: str = None, run_dir: Path = None, nowcast_dir: Path = None) -> dict:
     """Corrected spectra of run `issue` at every station and lead time -> the JSON structure (module docstring)."""
-    model = load_model(model_name or fcfg.FORECAST_MODEL)
+    model_name = model_name or fcfg.FORECAST_MODEL
+    # the pinned model; another model (--model): its newest checkpoint
+    model = load_model(model_name, fcfg.FORECAST_MODEL_TIMESTAMP if model_name == fcfg.FORECAST_MODEL else None)
     stations = station_setup()
     data = build_inputs(issue, run_dir, nowcast_dir, stations)
     f = data["freq"]

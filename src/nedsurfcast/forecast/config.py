@@ -3,6 +3,8 @@ Forecast configuration: archived NOAA GFS-Wave forecasts + RWS buoys
 ======================================================================
 """
 
+from pathlib import Path
+
 from nedsurfcast import config as cfg
 
 FORECAST_DIR = cfg.PROCESSED_DIR / "forecast"
@@ -114,5 +116,10 @@ CHECKPOINT_DIR = cfg.ROOT / "checkpoints"
 # format as the archive, separate folder
 GFSWAVE_LIVE_DIR = cfg.RAW_DIR / "gfswave_live"
 FORECAST_MODEL = "cnn-hlf"                    # name in forecast/models.MODELS, loaded from CHECKPOINT_DIR
+FORECAST_MODEL_TIMESTAMP = "20261125-144439"  # pinned: its checkpoints are in git (.gitignore exception);
+                                              # change both after training a new model
+# stations, their GFS cells and station_location for live forecasts without the zarr (in git;
+# python -m nedsurfcast.forecast.preprocess --forecast-static)
+FORECAST_STATIC_FILE = Path(__file__).parent / "static" / "forecast_static.nc"
 FORECAST_OUTPUT_DIR = FORECAST_DIR / "forecasts"   # forecast_YYYYMMDD_HHz.json + forecast_latest.json
 EXAMPLES_DIR = FORECAST_DIR / "examples"      # forecast/examples.py: best/worst corrected historical forecasts

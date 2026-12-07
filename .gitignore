@@ -10,4 +10,7 @@ wheels/
 .venv
 
 data/
-checkpoints/
+# checkpoints are local, except the model live forecasts use (fcfg.FORECAST_MODEL at FORECAST_MODEL_TIMESTAMP);
+# "checkpoints/*" instead of "checkpoints/": git cannot re-include files inside an ignored folder
+checkpoints/*
+!checkpoints/cnn-hlf_20261125-144439_*.pt

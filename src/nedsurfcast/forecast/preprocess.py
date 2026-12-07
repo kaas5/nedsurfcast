@@ -34,16 +34,21 @@ Zarr groups (one store, fcfg.PARTITION_ZARR):
                                      distance to land (EMODnet DTM and GFS's 0.25 deg coastline) and the mean
                                      depth along the ray: location and fetch features (forecast/load_data.py)
 
+Outside the zarr, fcfg.FORECAST_STATIC_FILE (section 8, kept in git): the stations, their GFS cells and
+station_location in one small file, so live forecasts (forecast/predict.py) run without the zarr.
+
 `time` is the issue time; valid_time = time + lead_hours. Samples and misses index the other
 groups with time_idx, lead_idx and station. Model inputs and targets are not stored: forecast/load_data.py
 builds them from these groups.
 
-Run from anywhere with: python -m nedsurfcast.forecast.preprocess [--station-spectra | --rebuilt-spectra | --location]
+Run from anywhere with: python -m nedsurfcast.forecast.preprocess [--station-spectra | --rebuilt-spectra | --location |
+                                                                   --forecast-static]
 """
 
 import io
 import json
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -754,6 +759,66 @@ def append_station_location():
                        index=ds["station"].values).round(1).to_string())
 
 
+# ---------------------------------------------------------------------------
+# 8. STATIC FILE FOR LIVE FORECASTS (forecast/predict.py without the zarr)
+# ---------------------------------------------------------------------------
+
+MAX_CORNERS = 4
+
+
+def export_forecast_static(path=None) -> xr.Dataset:
+    """What a live forecast needs from this dataset, in one small netCDF file (fcfg.FORECAST_STATIC_FILE, kept
+    in git), so forecast/predict.py runs without the zarr (e.g. in GitHub Actions). Two groups:
+        stations          per station of fcfg.RWS_SPECTRA_STATIONS: lat, lon, station_name, nearest sea cell,
+                          and the bilinear sea corners and weights of station_cells (corner_lat, corner_lon,
+                          corner_weight; NaN-padded to MAX_CORNERS; no sea corner -> the nearest cell, weight 1)
+        station_location  the group station_location for these stations (location and fetch features)
+    Rebuild it after rebuilding the stations or station_location groups:
+    python -m nedsurfcast.forecast.preprocess --forecast-static"""
+    path = Path(path or fcfg.FORECAST_STATIC_FILE)
+    st = load("stations").load()
+    loc = load("station_location").load()
+    sea_mask = load("grid")["sea_mask"].load()
+    names = [s for s in st["station"].values if s in fcfg.RWS_SPECTRA_STATIONS]
+    corner_lat, corner_lon, corner_w = (np.full((len(names), MAX_CORNERS), np.nan) for _ in range(3))
+    for k, s in enumerate(names):
+        c = station_cells(sea_mask, float(st["lat"].sel(station=s)), float(st["lon"].sel(station=s)))
+        stored = (float(st["nearest_lat"].sel(station=s)), float(st["nearest_lon"].sel(station=s)))
+        assert np.allclose(c["nearest"], stored), f"{s}: nearest cell {c['nearest']} != dataset {stored}"
+        corners, w = (c["corners"], c["weights"]) if len(c["corners"]) else ([stored], np.array([1.0]))
+        corner_lat[k, :len(corners)] = [a for a, _ in corners]
+        corner_lon[k, :len(corners)] = [o for _, o in corners]
+        corner_w[k, :len(corners)] = w
+    stations = xr.Dataset(
+        {"lat": ("station", st["lat"].sel(station=names).values),
+         "lon": ("station", st["lon"].sel(station=names).values),
+         "station_name": ("station", st["station_name"].sel(station=names).values.astype(str)),
+         "nearest_lat": ("station", st["nearest_lat"].sel(station=names).values),
+         "nearest_lon": ("station", st["nearest_lon"].sel(station=names).values),
+         "corner_lat": (("station", "corner"), corner_lat), "corner_lon": (("station", "corner"), corner_lon),
+         "corner_weight": (("station", "corner"), corner_w,
+                           {"long_name": "bilinear weight of the sea corner (HTSGW, wind); NaN = no corner"})},
+        coords={"station": names},
+        attrs={"description": "stations of the forecast dataset for live forecasts (forecast/predict.py)",
+               "source": str(fcfg.PARTITION_ZARR), "created": pd.Timestamp.now(tz="UTC").isoformat(),
+               "gfs_spectrum_shape": json.dumps(fcfg.GFS_SPECTRUM_SHAPE)})
+    location = loc.sel(station=names)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stations.to_netcdf(path, mode="w", group="stations")
+    location.to_netcdf(path, mode="a", group="station_location")
+    print(f"{path}: {len(names)} stations ({path.stat().st_size / 1024:.0f} kB)")
+    return stations
+
+
+def load_forecast_static(path=None) -> tuple[xr.Dataset, xr.Dataset] | None:
+    """(stations, station_location) from the static file of export_forecast_static, or None if it is missing."""
+    path = Path(path or fcfg.FORECAST_STATIC_FILE)
+    if not path.exists():
+        return None
+    with xr.open_dataset(path, group="stations") as st, xr.open_dataset(path, group="station_location") as loc:
+        return st.load(), loc.load()
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -764,8 +829,10 @@ if __name__ == "__main__":
                     help="only (re)build the gfs_rebuilt and gfs_nowcast groups in the existing dataset")
     ap.add_argument("--location", action="store_true",
                     help="only (re)build the station_location group in the existing dataset")
+    ap.add_argument("--forecast-static", action="store_true",
+                    help="only (re)write the static file of the live forecasts (fcfg.FORECAST_STATIC_FILE)")
     args = ap.parse_args()
-    everything = not (args.station_spectra or args.rebuilt_spectra or args.location)
+    everything = not (args.station_spectra or args.rebuilt_spectra or args.location or args.forecast_static)
     if everything:
         groups = build_partition_dataset()
         save(groups)
@@ -776,3 +843,5 @@ if __name__ == "__main__":
         append_gfs_rebuilt()
     if everything or args.location:
         append_station_location()
+    if everything or args.location or args.forecast_static:
+        export_forecast_static()

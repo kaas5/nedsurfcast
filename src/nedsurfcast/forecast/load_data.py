@@ -231,8 +231,9 @@ def history_band_features(data: dict) -> np.ndarray:
 
 
 def _station_location(data: dict):
-    """The station_location group and, per data row, the index of its station in it."""
-    loc = load("station_location").load()
+    """The station_location group and, per data row, the index of its station in it. data["station_location"]
+    (a Dataset of that layout, e.g. from the static file of live forecasts) is used instead of the zarr."""
+    loc = data["station_location"] if "station_location" in data else load("station_location").load()
     names = loc["station"].values
     st = data["meta"]["station"].to_numpy()
     order = np.argsort(names)
