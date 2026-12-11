@@ -11,9 +11,8 @@ Inputs (download/gfs.py --live, in fcfg.GFSWAVE_LIVE_DIR; the same file format a
     run at T - 24 h, f000-f021                nowcast at 00/03z of the previous day; history fallback
     06/12/18z runs of the previous day, f000/f003   nowcast: history features before T
 
-Per station (preprocess section 2 and 6): the nearest sea cell gives the partitions -> rebuilt spectrum
-(common.partition.synthesize_spectrum for the model input, preprocess._spectra_from_parts for the history,
-both stored as float32 like the zarr), HTSGW and wind are bilinear over the sea corners, peak period and
+Per station (preprocess sections 2, 3 and 6): the nearest sea cell gives the partitions -> rebuilt spectrum
+(preprocess.rebuild_spectra, float32 like the zarr; the model input and the history), HTSGW and wind are bilinear over the sea corners, peak period and
 direction nearest. load_data.history_pairs_from gives the same history pairs as in training. Location and
 fetch features come from station_location (static per station).
 
@@ -46,11 +45,11 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from nedsurfcast.common.partition import partition_spectrum, synthesize_spectrum
+from nedsurfcast.common.partition import partition_spectrum
 from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.checkpoints import load_model
 from nedsurfcast.forecast.load_data import PERIOD_BANDS, _wind_from, corrected_spectrum, features, history_pairs_from
-from nedsurfcast.forecast.preprocess import (_spectra_from_parts, extract_gfs_cells, gfs_parts, load,
+from nedsurfcast.forecast.preprocess import (extract_gfs_cells, load, rebuild_spectra,
                                              load_forecast_static, spectrum_freqs, station_cells)
 from nedsurfcast.forecast.scoring import band_hm0
 
@@ -128,10 +127,9 @@ def _parts(pts: xr.Dataset, cell_idx: list[int]) -> np.ndarray:
 
 
 def _rebuilt(parts: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(..., 4, 3) -> history spectra (..., freq) as in the zarr groups gfs_rebuilt / gfs_nowcast (float32)."""
-    e, d = _spectra_from_parts(parts.reshape(-1, 4, 3), f)
-    shape = parts.shape[:-2] + (len(f),)
-    return (e.reshape(shape).astype(np.float32).astype(float), d.reshape(shape).astype(np.float32).astype(float))
+    """(..., 4, 3) -> rebuilt spectra (..., freq) as in the zarr groups gfs_rebuilt / gfs_nowcast (float32 values)."""
+    e, d = rebuild_spectra(parts, f)
+    return e.astype(float), d.astype(float)
 
 
 def build_inputs(issue: dt.datetime, run_dir: Path = None, nowcast_dir: Path = None, stations: dict = None) -> dict:
@@ -155,11 +153,7 @@ def build_inputs(issue: dt.datetime, run_dir: Path = None, nowcast_dir: Path = N
         raise ValueError(f"run {issue:%Y%m%d %H}z has lead times {pts['lead_hours'].values}, expected {leads}")
     parts = _parts(pts, near)                                              # (lead, station, 4, 3)
     n_lead, n_st = parts.shape[:2]
-    gfs_e = np.full((n_lead, n_st, len(f)), np.nan, dtype=np.float32)
-    gfs_d = np.full_like(gfs_e, np.nan)
-    for il in range(n_lead):
-        for k in range(n_st):
-            gfs_e[il, k], gfs_d[il, k] = synthesize_spectrum(gfs_parts(*parts[il, k].T), f, fcfg.GFS_SPECTRUM_SHAPE)
+    gfs_e, gfs_d = _rebuilt(parts, f)                                     # model input, (lead, station, freq)
     bulk = {}
     for v, src in (("gfs_htsgw", "htsgw"), ("gfs_u10", "u10"), ("gfs_v10", "v10")):
         a = pts[src].values[0]                                             # (lead, cell)
@@ -171,7 +165,7 @@ def build_inputs(issue: dt.datetime, run_dir: Path = None, nowcast_dir: Path = N
     # rebuilt spectra of this run and of the previous day's run (time, lead, station, freq)
     e_all = np.full((2, n_lead, n_st, len(f)), np.nan)
     d_all = np.full_like(e_all, np.nan)
-    e_all[1], d_all[1] = _rebuilt(parts, f)
+    e_all[1], d_all[1] = gfs_e, gfs_d
     prev = extract_gfs_cells([_run_file(run_dir, previous)], cells)
     prev_leads = list(prev["lead_hours"].values)
     if not set(PREVIOUS_LEADS) <= set(prev_leads):
@@ -200,7 +194,7 @@ def build_inputs(issue: dt.datetime, run_dir: Path = None, nowcast_dir: Path = N
     t_issue = np.datetime64(issue, "ns")
     meta = pd.DataFrame({"time": np.full(len(il), t_issue), "station": np.array(names)[ist],
                          "lead_hours": leads[il]} | {v: a[il, ist] for v, a in bulk.items()})
-    data = {"gfs_energy": gfs_e[il, ist].astype(float), "gfs_direction": gfs_d[il, ist].astype(float),
+    data = {"gfs_energy": gfs_e[il, ist], "gfs_direction": gfs_d[il, ist],
             "freq": f, "index": (it, il, ist), "meta": meta, "station_location": stations["location"]}
     data["history_pairs"] = history_pairs_from(e_all, d_all, np.array([np.datetime64(previous, "ns"), t_issue]),
                                                leads, e_nc, d_nc, nc_times, data["index"])

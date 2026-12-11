@@ -8,12 +8,18 @@ Per station and month one file rws_spectra/<station>/<station>_YYYY_MM.nc with d
     spread           (deg)          directional spread per frequency
 
 Spectra arrive every 30 minutes. The API only holds about one year of values (older events
-are null), so run this regularly: finished months are skipped, the running month is refreshed.
+are null), so run this regularly.
+
+A month file is complete if it was downloaded after the month ended (attribute "downloaded", for older files
+without it the file's modification time). Complete files are skipped; the running month and months
+downloaded while they were running are downloaded again. The new file replaces the old one only if it has
+at least as many spectra (the API drops old values: a late refresh must not lose data).
 
 Run from anywhere with: python -m nedsurfcast.download.rws_spectra
 """
 
 import datetime as dt
+import os
 
 import numpy as np
 import xarray as xr
@@ -62,15 +68,35 @@ def _fetch_series(session, station: str, obs_id: str, start: dt.datetime, end: d
     return times, values, meta
 
 
+def _downloaded_at(filename) -> dt.datetime:
+    """When the file was downloaded (UTC): its "downloaded" attribute, else its modification time."""
+    with xr.open_dataset(filename) as ds:
+        stamp = ds.attrs.get("downloaded")
+    if stamp:
+        return dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+    return dt.datetime.fromtimestamp(os.path.getmtime(filename), dt.timezone.utc).replace(tzinfo=None)
+
+
+def _n_spectra(filename) -> int:
+    with xr.open_dataset(filename) as ds:
+        return ds.sizes["time"]
+
+
 def download_station_month(session, station: str, month: dt.datetime, overwrite: bool = False):
+    """One station-month (the whole month, whatever the start and end of the run). Skipped if the file
+    is complete (downloaded after the month ended), unless overwrite. An existing file is only replaced by
+    one with at least as many spectra."""
     month_end = (month.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
     out_dir = fcfg.RWS_SPECTRA_DIR / station
     out_dir.mkdir(parents=True, exist_ok=True)
     filename = out_dir / f"{station}_{month:%Y_%m}.nc"
-    month_finished = month_end <= dt.datetime.utcnow()
-    if filename.exists() and month_finished and not overwrite:
-        print(f"{filename.name}: already exists and overwrite=False, skipping")
-        return
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+    if filename.exists() and not overwrite:
+        downloaded = _downloaded_at(filename)
+        if downloaded >= month_end:
+            print(f"{filename.name}: complete (downloaded {downloaded:%Y-%m-%d}), skipping")
+            return
+        print(f"{filename.name}: downloaded {downloaded:%Y-%m-%d %H:%M} before the month ended, refreshing")
 
     series, meta = {}, {}
     for obs_id, name in fcfg.RWS_SPECTRA_SERIES.items():
@@ -94,9 +120,16 @@ def download_station_month(session, station: str, month: dt.datetime, overwrite:
 
     lon, lat = meta.get("location", {}).get("geometry", {}).get("coordinates", [np.nan, np.nan])[:2]
     ds.attrs = {"station": station, "station_name": meta.get("location", {}).get("properties", {}).get("locationName", ""),
-                "lat": lat, "lon": lon, "source": f"{fcfg.RWS_SPECTRA_URL} ({fcfg.RWS_SPECTRA_SOURCE})"}
-    ds.to_netcdf(filename)
-    print(f"{filename.name}: {ds.sizes['time']} spectra written")
+                "lat": lat, "lon": lon, "source": f"{fcfg.RWS_SPECTRA_URL} ({fcfg.RWS_SPECTRA_SOURCE})",
+                "downloaded": f"{now:%Y-%m-%dT%H:%M:%SZ}"}   # complete if >= the month's end
+    n_old = _n_spectra(filename) if filename.exists() else 0
+    if ds.sizes["time"] < n_old:
+        print(f"WARNING {filename.name}: download has {ds.sizes['time']} spectra, the existing file {n_old}: kept the existing file")
+        return
+    tmp = filename.with_suffix(".nc.tmp")                           # write fully, then replace
+    ds.to_netcdf(tmp)
+    os.replace(tmp, filename)
+    print(f"{filename.name}: {ds.sizes['time']} spectra written" + (f" (was {n_old})" if n_old else ""))
 
 
 def download_rws_spectra(stations=None, start: dt.datetime = cfg.START_DATE, end: dt.datetime = cfg.END_DATE,

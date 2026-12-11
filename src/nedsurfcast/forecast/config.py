@@ -15,6 +15,10 @@ GFSWAVE_URL = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 GFSWAVE_GRID = "global.0p25"     # global.0p16 stops at 52.5N, atlocn.0p16 is the western Atlantic only
 GFSWAVE_CYCLES = [0]             # issue hours per day (0, 6, 12, 18 available)
 GFSWAVE_LEAD_HOURS = list(range(0, 73, 3))
+# The archive download (download/gfs.py) fetches more than the model uses: every run of the day up to 120 h.
+# Training (preprocess.load_gfs_runs), scoring and live forecasts still use GFSWAVE_CYCLES and GFSWAVE_LEAD_HOURS.
+GFSWAVE_DOWNLOAD_CYCLES = [0, 6, 12, 18]
+GFSWAVE_DOWNLOAD_LEAD_HOURS = list(range(0, 121, 3))
 # GRIB messages to keep, as "<VAR>:<level>" in the .idx files; each message is the full global field
 GFSWAVE_FIELDS = [
     "HTSGW:surface",             # significant wave height (m)
@@ -90,18 +94,12 @@ BUOY_PARTITION_KWARGS = dict(                 # passed to partition_spectrum
     min_hs=0.1,
 )
 
-""" Partition dataset: GFS wave systems matched to buoy wave systems (forecast/preprocess.py) """
+""" Forecast dataset: GFS-Wave and buoy spectra at the stations (forecast/preprocess.py) """
 # JONSWAP shape per GFS partition when rebuilding a 1D spectrum (common.partition.shape_parameters): gamma
 # and tail exponent n (E ~ f^-n) from "lo" below t_lo to "hi" above t_hi seconds peak period. Fitted to GFS's
 # own point spectra at K13/EURO by forecast/fit_spectrum_shape.py (classic JONSWAP: gamma 3.3, n 5).
 # The hi values sit on the bounds (gamma >= 1, n >= 3): GFS's long-period partitions are broad.
 GFS_SPECTRUM_SHAPE = dict(t_lo=8, t_hi=14, gamma=(1.74, 1.00), tail=(4.40, 3.00))
-MERGE_GFS = True                              # merge GFS partitions a 1D buoy cannot resolve (common.partition.merge_unresolvable)
-MATCH_KWARGS = dict(                          # common.partition.match_partitions; use the same for training and evaluation
-    max_dist=2.0,                             # normalised distance gate
-    sigma_f=0.02,                             # Hz per unit distance
-    sigma_dir=30.0,                           # degrees per unit distance
-)
 PARTITION_ZARR = FORECAST_DIR / "gfswave_partitions.zarr"
 
 """ Spectrum correction model (forecast/train_vs_gfs_point.py, forecast/train_vs_buoys.py): score tables """

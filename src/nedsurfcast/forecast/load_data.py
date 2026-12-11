@@ -46,17 +46,25 @@ FULLY_DEVELOPED = 2.3e4         # dimensionless fetch g X / U^2 beyond which win
 # ---------------------------------------------------------------------------
 
 def load_data() -> dict:
-    """Every (run, lead, station) with a buoy spectrum -> arrays (n, n_freq) and a meta table (n rows).
-    Only the stations in fcfg.RWS_SPECTRA_STATIONS (the zarr may hold stations that were dropped later)."""
+    """Every (run, lead, station) with a buoy spectrum and a rebuilt GFS spectrum -> arrays (n, n_freq) and a
+    meta table (n rows). Only the stations in fcfg.RWS_SPECTRA_STATIONS (the zarr may hold stations that were
+    dropped later)."""
     spec = load("spectra").load()
+    reb = load("gfs_rebuilt").load()
     st = load("station_times").load()
     stations = load("stations").load()
+    assert list(reb["station"].values) == list(spec["station"].values)
 
     use = np.isin(spec["station"].values, fcfg.RWS_SPECTRA_STATIONS)
-    it, il, ist = np.nonzero(st["has_buoy"].values & use)         # (time, lead, station)
+    has_gfs = np.isfinite(reb["energy"].values).all(-1)             # NaN: no partitions (missing run/lead time)
+    rows = st["has_buoy"].values & use
+    if (rows & ~has_gfs).any():
+        print(f"load_data: {int((rows & ~has_gfs).sum())} buoy rows without a GFS spectrum dropped")
+    it, il, ist = np.nonzero(rows & has_gfs)                        # (time, lead, station)
     take = lambda a: a[it, il, ist]
-    data = {v: take(spec[v].values).astype(float)
-            for v in ("buoy_energy", "buoy_direction", "gfs_energy", "gfs_direction")}
+    data = {v: take(spec[v].values).astype(float) for v in ("buoy_energy", "buoy_direction")}
+    data["gfs_energy"] = take(reb["energy"].values).astype(float)
+    data["gfs_direction"] = take(reb["direction"].values).astype(float)
     data["index"] = (it, il, ist)                                 # into (time, lead_hours, station)
     data["freq"] = spec["freq"].values
     meta = pd.DataFrame({

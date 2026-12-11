@@ -3,13 +3,15 @@ Download archived NOAA GFS-Wave forecasts (forecast pipeline)
 ===============================================================
 
 Run from anywhere with:
-    python -m nedsurfcast.download.gfs              gridded fields (fcfg.GFSWAVE_FIELDS)
+    python -m nedsurfcast.download.gfs              gridded fields (fcfg.GFSWAVE_FIELDS), runs at
+                                                    fcfg.GFSWAVE_DOWNLOAD_CYCLES up to max(GFSWAVE_DOWNLOAD_LEAD_HOURS)
     python -m nedsurfcast.download.gfs --spectra    point spectra at fcfg.GFSWAVE_SPEC_STATIONS
     python -m nedsurfcast.download.gfs --nowcast    analyses (f000/f003) of the 06/12/18z runs
     python -m nedsurfcast.download.gfs --live [--issue YYYYMMDDHH]   inputs of a live forecast (forecast/predict.py)
 """
 
 import datetime as dt
+import os
 import threading
 import numpy as np
 import xarray as xr
@@ -20,6 +22,7 @@ from nedsurfcast.forecast import config as fcfg
 # eccodes (used by cfgrib) is not thread-safe: parallel decoding crashes it. Downloads still run in parallel.
 _GRIB_LOCK = threading.Lock()
 # netCDF/HDF5 is not thread-safe either: concurrent writes fail or crash the process
+# (reads included: opening a file while another thread writes or opens one fails with "Not a valid ID" / HDF error)
 _NETCDF_LOCK = threading.Lock()
 
 
@@ -98,13 +101,15 @@ def download_gfswave_cycle(issue: dt.datetime, overwrite: bool = False, leads=No
     """One forecast run (fcfg.GFSWAVE_LEAD_HOURS, or `leads`) -> <out_dir>/gfswave_YYYYMMDD_HHz.nc with dims
     (lead_hours, lat, lon); out_dir defaults to fcfg.GFSWAVE_DIR.
 
+    An existing file is skipped only if it holds every lead time in `leads`; otherwise (e.g. an older 00z file
+    up to 72 h when 120 h is asked) the whole run is downloaded again and replaces it.
     The file is only written when every lead time is in, so an interrupted run leaves no partial file.
     """
     leads = fcfg.GFSWAVE_LEAD_HOURS if leads is None else leads
     out_dir = fcfg.GFSWAVE_DIR if out_dir is None else out_dir
     filename = out_dir / f"gfswave_{issue:%Y%m%d}_{issue:%H}z.nc"
-    if filename.exists() and not overwrite:
-        print(f"{filename.name}: already exists and overwrite=False, skipping")
+    if not overwrite and _has_leads(filename, leads):
+        print(f"{filename.name}: already exists with all lead times and overwrite=False, skipping")
         return
     tmp_dir = out_dir / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -125,8 +130,10 @@ def download_gfswave_cycle(issue: dt.datetime, overwrite: bool = False, leads=No
     ds = xr.concat(steps, dim="step")
     lead_hours = (ds.step.values / np.timedelta64(1, "h")).astype(int)
     ds = ds.drop_vars("step").assign_coords(step=lead_hours).rename(step="lead_hours")  # cfgrib's step attrs break reading back
+    tmp = filename.with_suffix(".nc.tmp")             # write fully, then replace: never a half-written run file
     with _NETCDF_LOCK:
-        ds.to_netcdf(filename)
+        ds.to_netcdf(tmp)
+        os.replace(tmp, filename)
     print(f"{filename.name}: {len(steps)} lead times written")
 
 
@@ -160,9 +167,12 @@ def _run_parallel(download_one, issues, max_workers: int):
 
 
 def download_gfswave(overwrite: bool = False, max_workers: int = 4):
-    """All gridded forecast runs from cfg.START_DATE to cfg.END_DATE, a few runs in parallel."""
+    """All gridded forecast runs from cfg.START_DATE to cfg.END_DATE at fcfg.GFSWAVE_DOWNLOAD_CYCLES with
+    lead times fcfg.GFSWAVE_DOWNLOAD_LEAD_HOURS, a few runs in parallel. Runs already on disk with fewer lead
+    times are downloaded again."""
     fcfg.GFSWAVE_DIR.mkdir(parents=True, exist_ok=True)
-    _run_parallel(lambda issue: download_gfswave_cycle(issue, overwrite), _issue_times(), max_workers)
+    _run_parallel(lambda issue: download_gfswave_cycle(issue, overwrite, fcfg.GFSWAVE_DOWNLOAD_LEAD_HOURS),
+                  _issue_times(fcfg.GFSWAVE_DOWNLOAD_CYCLES), max_workers)
 
 
 # ---------------------------------------------------------------------------
@@ -291,10 +301,17 @@ def latest_issue(cycle: int = None, days_back: int = 3) -> dt.datetime:
 
 
 def _has_leads(filename, leads) -> bool:
+    """Whether the file exists and holds every lead time in `leads`. A file that cannot be read (e.g. left
+    broken by an interrupted write) counts as missing, so it is downloaded again."""
     if not filename.exists():
         return False
-    with xr.open_dataset(filename) as ds:
-        return set(leads) <= set(int(h) for h in ds["lead_hours"].values)
+    with _NETCDF_LOCK:
+        try:
+            with xr.open_dataset(filename) as ds:
+                return set(leads) <= set(int(h) for h in ds["lead_hours"].values)
+        except (OSError, RuntimeError, ValueError, KeyError) as err:
+            print(f"{filename.name}: unreadable ({type(err).__name__}: {err}), downloading again")
+            return False
 
 
 def download_live(issue: dt.datetime = None, overwrite: bool = False) -> dt.datetime:
