@@ -4,7 +4,7 @@ Folds and scores of the spectrum correction model
 
 Folds (combined unseen station and unseen months): the issue times are split in TEST_BLOCKS equal ~monthly
 blocks. A fold tests a held-out station group inside its test blocks and trains on the other groups outside
-those blocks and TEST_GAP_HOURS around them (forecasts up to 72 h of neighbouring runs share valid times, plus
+those blocks and TEST_GAP_HOURS around them (forecasts up to the longest lead time of neighbouring runs share valid times, plus
 a day against autocorrelation). Alternating blocks keep every season in training.
     point_station_folds   the stations with a GFS point spectrum: station k tests blocks k, k + n, ...
     station_group_folds   every station group twice: on the even and on the odd blocks
@@ -31,7 +31,7 @@ from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.load_data import PERIOD_BANDS, weighted_vector
 
 EVAL_MIN_LEAD = 3               # h; lead 0 is the GFS analysis, not a forecast
-SCORE_LEADS = [3, 6, 12, 24, 48, 72]
+SCORE_LEADS = [3, 6, 12, 24, 48, 72, 96, 120]
 TEST_BLOCKS = 12
 TEST_GAP_HOURS = max(fcfg.GFSWAVE_LEAD_HOURS) + 24
 BOOTSTRAP = 1000
@@ -104,13 +104,13 @@ def band_hm0(energy: np.ndarray, f: np.ndarray, lo: float = 0.0, hi: float = 1.0
 def _terms(sets: dict, data: dict, rows: np.ndarray) -> tuple[dict, dict]:
     """Per scored row: squared error per metric of every set, and the squared measured value per metric."""
     f = data["freq"]
-    eb, db = data["buoy_energy"][rows], data["buoy_direction"][rows]
+    eb, db = data["buoy_energy"][rows].astype(float), data["buoy_direction"][rows].astype(float)   # float64 sums
     bs, bc = weighted_vector(eb, db)
     hb = {"Hm0": band_hm0(eb, f)} | {f"Hm0 {b}": band_hm0(eb, f, lo, hi) for b, (lo, hi) in PERIOD_BANDS.items()}
     ref = {"sqrt(E)": eb.mean(1), "direction": ((bs ** 2 + bc ** 2) / 2).mean(1)} | {k: v ** 2 for k, v in hb.items()}
     err = {}
     for name, (e, d) in sets.items():
-        e, d = e[rows], d[rows]
+        e, d = e[rows].astype(float), d[rows].astype(float)
         vs, vc = weighted_vector(e, d)
         t = {"sqrt(E)": ((np.sqrt(e) - np.sqrt(eb)) ** 2).mean(1),
              "direction": (((vs - bs) ** 2 + (vc - bc) ** 2) / 2).mean(1),

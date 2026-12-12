@@ -18,7 +18,7 @@ Feature blocks (only GFS-derived input: the correction must also work at grid ce
                     spectrum, plus GFS HTSGW, wind, peak period/direction and the lead time
     history-bands   per period band and lag (HISTORY_LAGS): change of Hm0, mean frequency and mean direction
                     of the rebuilt GFS spectrum since `lag` hours earlier. From the same run, or before the
-                    issue time from the GFS nowcast (f000/f003 of the 06/12/18z runs): known at the issue time
+                    issue time from the latest earlier run (6 h apart, f000/f003): known at the issue time
     location        per period band, as seen from the band's mean direction and frequency: log10 distance to
                     land, tanh(k h) at the buoy and along the incoming ray; log10 fetch in the wind direction.
                     Functions of the incoming waves, so not a fixed station identifier
@@ -37,6 +37,7 @@ from nedsurfcast.forecast.preprocess import load
 EPS = 1e-3                      # m2/Hz added before logs and in the direction weights
 PERIOD_BANDS = {"T>10 s": (0.0, 0.1), "6-10 s": (0.1, 1 / 6), "T<6 s": (1 / 6, 1.0)}   # Hz, [lo, hi)
 HISTORY_LAGS = (6, 12, 24)      # h
+HISTORY_MAX_BACK = 24           # h; how much further back a missing run may be replaced by an earlier one
 G = 9.81
 FULLY_DEVELOPED = 2.3e4         # dimensionless fetch g X / U^2 beyond which wind sea stops growing
 
@@ -48,7 +49,7 @@ FULLY_DEVELOPED = 2.3e4         # dimensionless fetch g X / U^2 beyond which win
 def load_data() -> dict:
     """Every (run, lead, station) with a buoy spectrum and a rebuilt GFS spectrum -> arrays (n, n_freq) and a
     meta table (n rows). Only the stations in fcfg.RWS_SPECTRA_STATIONS (the zarr may hold stations that were
-    dropped later)."""
+    dropped later). The spectra are float32 (as in the zarr) to keep the memory of the full dataset small."""
     spec = load("spectra").load()
     reb = load("gfs_rebuilt").load()
     st = load("station_times").load()
@@ -62,9 +63,9 @@ def load_data() -> dict:
         print(f"load_data: {int((rows & ~has_gfs).sum())} buoy rows without a GFS spectrum dropped")
     it, il, ist = np.nonzero(rows & has_gfs)                        # (time, lead, station)
     take = lambda a: a[it, il, ist]
-    data = {v: take(spec[v].values).astype(float) for v in ("buoy_energy", "buoy_direction")}
-    data["gfs_energy"] = take(reb["energy"].values).astype(float)
-    data["gfs_direction"] = take(reb["direction"].values).astype(float)
+    data = {v: take(spec[v].values).astype(np.float32) for v in ("buoy_energy", "buoy_direction")}
+    data["gfs_energy"] = take(reb["energy"].values).astype(np.float32)
+    data["gfs_direction"] = take(reb["direction"].values).astype(np.float32)
     data["index"] = (it, il, ist)                                 # into (time, lead_hours, station)
     data["freq"] = spec["freq"].values
     meta = pd.DataFrame({
@@ -91,7 +92,7 @@ def _attach_point_spectra(data: dict):
     ok = (ist >= 0) & (it < len(times))
     ok[ok] &= times[it[ok]] == m["time"].to_numpy()[ok]
     nf = len(data["freq"])
-    energy, direction = np.full((len(m), nf), np.nan), np.full((len(m), nf), np.nan)
+    energy, direction = np.full((len(m), nf), np.nan, np.float32), np.full((len(m), nf), np.nan, np.float32)
     energy[ok] = ps["gfs_spec_energy"].values[it[ok], il[ok], ist[ok]]
     direction[ok] = ps["gfs_spec_direction"].values[it[ok], il[ok], ist[ok]]
     data["point_energy"], data["point_direction"] = energy, direction
@@ -117,7 +118,8 @@ def residual(eb, db, eg, dg) -> np.ndarray:
 
 
 def targets(data: dict) -> np.ndarray:
-    return residual(data["buoy_energy"], data["buoy_direction"], data["gfs_energy"], data["gfs_direction"])
+    """float32 (n, 3 * n_freq), the layout of residual()."""
+    return residual(data["buoy_energy"], data["buoy_direction"], data["gfs_energy"], data["gfs_direction"]).astype(np.float32, copy=False)
 
 
 def corrected_spectrum(data: dict, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -182,60 +184,60 @@ def _band_directions(data: dict) -> dict[str, tuple[np.ndarray, np.ndarray]]:
 
 def _history_pairs(data: dict, lags=HISTORY_LAGS) -> list[tuple]:
     """Per lag: (energy, direction) of the rebuilt GFS spectrum at the valid time and `lag` hours earlier
-    (group "gfs_rebuilt"); the earlier one is NaN where it does not exist.
-
-    The earlier spectrum comes from the same run if lead - lag >= 0. Before the issue time it is the GFS
-    nowcast at that valid time (group "gfs_nowcast"), and only where that is missing the run issued 24 h
-    earlier (lead - lag + 24). Everything exists at the issue time, no future information."""
+    (group "gfs_rebuilt"); the earlier one is NaN where it does not exist (history_pairs_from)."""
     if "history_pairs" in data:
         return data["history_pairs"]
     reb = load("gfs_rebuilt")
-    nc = load("gfs_nowcast")
-    assert list(nc["station"].values) == list(reb["station"].values)
-    data["history_pairs"] = history_pairs_from(
-        reb["energy"].values.astype(float), reb["direction"].values.astype(float), reb["time"].values,
-        reb["lead_hours"].values, nc["energy"].values.astype(float), nc["direction"].values.astype(float),
-        nc["valid_time"].values, data["index"], lags)
+    data["history_pairs"] = history_pairs_from(reb["energy"].values, reb["direction"].values, reb["time"].values,
+                                               reb["lead_hours"].values, data["index"], lags)
     return data["history_pairs"]
 
 
-def history_pairs_from(e_all, d_all, times, leads, e_nc, d_nc, nc_times, index, lags=HISTORY_LAGS) -> list[tuple]:
+def history_pairs_from(e_all, d_all, times, leads, index, lags=HISTORY_LAGS,
+                       interval=fcfg.HISTORY_RUN_INTERVAL, max_back=HISTORY_MAX_BACK) -> list[tuple]:
     """The pairs of _history_pairs from arrays (also used for live forecasts, forecast/predict.py):
         e_all, d_all    rebuilt spectra (time, lead_hours, station, freq) of the runs at issue `times` (sorted)
-        e_nc, d_nc      rebuilt nowcast spectra (valid_time, station, freq) at `nc_times` (sorted)
-        index           (it, il, ist) per data row into (time, lead_hours, station)"""
-    leads = list(leads)
+        index           (it, il, ist) per data row into (time, lead_hours, station)
+
+    The spectrum `lag` hours before the valid time of run T at lead h comes from the latest run that covers
+    that time: run T itself at lead h - lag if h >= lag, otherwise the run `interval` hours earlier, then the
+    one before it, ..., at the shortest lead time >= 0 (f000/f003 with 6-hourly runs and 3-hourly leads).
+    Where that run or lead time is missing (or NaN), the next earlier run at a longer lead time is used, up to
+    lag + max_back hours before T. Only runs issued at or before T are used: no future information."""
+    leads = np.asarray(leads)
     it, il, ist = index
-    lead = np.asarray(leads)[il]
-    now = (e_all[it, il, ist], d_all[it, il, ist])
+    issue, lead = times[it], leads[il]
+    now = (e_all[it, il, ist].astype(np.float32), d_all[it, il, ist].astype(np.float32))       # float32 as the zarr
     pairs = []
     for lag in lags:
-        same_run = lead - lag >= 0
-        prev_lead = np.where(same_run, lead - lag, lead - lag + 24)
-        prev_time = np.where(same_run, times[it], times[it] - np.timedelta64(24, "h"))
-        jt = np.searchsorted(times, prev_time)
-        ok = (jt < len(times)) & (prev_lead <= max(leads))
-        ok[ok] &= times[jt[ok]] == prev_time[ok]
-        jl = np.searchsorted(leads, np.clip(prev_lead, 0, max(leads)))
         e_prev, d_prev = np.full_like(now[0], np.nan), np.full_like(now[1], np.nan)
-        e_prev[ok], d_prev[ok] = e_all[jt[ok], jl[ok], ist[ok]], d_all[jt[ok], jl[ok], ist[ok]]
-
-        # before the issue time: nowcast at the earlier valid time, where it exists
-        valid_prev = times[it] + (lead - lag).astype("timedelta64[h]")
-        jn = np.clip(np.searchsorted(nc_times, valid_prev), 0, len(nc_times) - 1)
-        use = ~same_run & (nc_times[jn] == valid_prev)
-        use[use] &= np.isfinite(e_nc[jn[use], ist[use]]).all(1)
-        e_prev[use], d_prev[use] = e_nc[jn[use], ist[use]], d_nc[jn[use], ist[use]]
+        todo = np.ones(len(it), bool)
+        for back in range(0, lag + max_back + 1, interval):       # hours between the issue times
+            prev_lead = lead - lag + back
+            run = issue - np.timedelta64(back, "h")
+            jt = np.searchsorted(times, run)
+            jl = np.searchsorted(leads, prev_lead)
+            ok = todo & (prev_lead >= 0) & (jt < len(times)) & (jl < len(leads))
+            ok[ok] &= (times[jt[ok]] == run[ok]) & (leads[jl[ok]] == prev_lead[ok])
+            ok[ok] &= np.isfinite(e_all[jt[ok], jl[ok], ist[ok]]).all(-1)
+            e_prev[ok], d_prev[ok] = e_all[jt[ok], jl[ok], ist[ok]], d_all[jt[ok], jl[ok], ist[ok]]
+            todo &= ~ok
+            if not todo.any():
+                break
         pairs.append((now, (e_prev, d_prev)))
     return pairs
 
 
 def history_band_features(data: dict) -> np.ndarray:
     """Per period band and lag: change of Hm0, mean frequency (dispersion drift) and mean direction vector.
-    36 features for 3 bands and 3 lags. Missing values (empty band, no earlier spectrum) -> 0 ("no change")."""
-    f = data["freq"]
-    return np.hstack([np.nan_to_num(_band_summary(*now, f) - _band_summary(*prev, f))
-                      for now, prev in _history_pairs(data)])
+    36 features for 3 bands and 3 lags. Missing values (empty band, no earlier spectrum) -> 0 ("no change").
+    Kept in data["history_features"]; the history spectra (data["history_pairs"]) are dropped then, they are large."""
+    if "history_features" not in data:
+        f = data["freq"]
+        data["history_features"] = np.hstack([np.nan_to_num(_band_summary(*now, f) - _band_summary(*prev, f))
+                                              for now, prev in _history_pairs(data)]).astype(np.float32)
+        data.pop("history_pairs", None)
+    return data["history_features"]
 
 
 def _station_location(data: dict):
@@ -250,13 +252,14 @@ def _station_location(data: dict):
     return loc, k
 
 
-def lookup(table: np.ndarray, direction_deg: np.ndarray) -> np.ndarray:
-    """table (n, n_directions, evenly spaced from 0 deg) at per-row directions (n,) -> (n,); NaN direction -> NaN."""
+def lookup(table: np.ndarray, station: np.ndarray, direction_deg: np.ndarray) -> np.ndarray:
+    """table (n_station, n_directions, evenly spaced from 0 deg) at per-row station indices and directions (n,)
+    -> (n,); NaN direction -> NaN."""
     n_dir = table.shape[1]
     ok = np.isfinite(direction_deg)
     k = np.zeros(len(direction_deg), int)
     k[ok] = np.round(direction_deg[ok] / (360 / n_dir)).astype(int) % n_dir
-    out = table[np.arange(len(k)), k].astype(float)
+    out = table[station, k].astype(float)
     out[~ok] = np.nan
     return out
 
@@ -285,12 +288,12 @@ def location_features(data: dict) -> np.ndarray:
     incoming ray at the band's mean frequency; plus log10 fetch in the wind direction. 10 features; NaN in an
     empty band (imputed by the model pipeline)."""
     loc, k = _station_location(data)
-    dist, ray, h0 = loc["distance_to_land"].values[k], loc["ray_depth"].values[k], loc["depth"].values[k]
+    dist, ray, h0 = loc["distance_to_land"].values, loc["ray_depth"].values, loc["depth"].values[k]
     out = []
     for f_mean, theta in _band_directions(data).values():
-        out += [np.log10(lookup(dist, theta)), tanh_kh(f_mean, h0), tanh_kh(f_mean, lookup(ray, theta))]
+        out += [np.log10(lookup(dist, k, theta)), tanh_kh(f_mean, h0), tanh_kh(f_mean, lookup(ray, k, theta))]
     wind_from, _ = _wind_from(data)
-    out.append(np.log10(lookup(dist, wind_from)))
+    out.append(np.log10(lookup(dist, k, wind_from)))
     return np.column_stack(out)
 
 
@@ -299,15 +302,15 @@ def fetch_features(data: dict) -> np.ndarray:
     log10 Hs ratio of fetch-limited growth and log10(g D_real / U^2); in the mean direction of the < 6 s and
     6-10 s bands log10(D_real / D_GFS). 5 features, all 0 where GFS's coastline is right."""
     loc, k = _station_location(data)
-    real, gfs = loc["distance_to_land"].values[k], loc["gfs_distance_to_land"].values[k]
+    real, gfs = loc["distance_to_land"].values, loc["gfs_distance_to_land"].values
     wind_from, speed = _wind_from(data)
-    xr_w, xg_w = lookup(real, wind_from), lookup(gfs, wind_from)
+    xr_w, xg_w = lookup(real, k, wind_from), lookup(gfs, k, wind_from)
     out = [np.log10(xr_w / xg_w), fetch_limited_log_ratio(xr_w, xg_w, speed),
            np.log10(G * xr_w * 1e3 / np.maximum(speed, 1.0) ** 2)]
     bands = _band_directions(data)
     for band in ("T<6 s", "6-10 s"):
         theta = bands[band][1]
-        out.append(np.log10(lookup(real, theta) / lookup(gfs, theta)))
+        out.append(np.log10(lookup(real, k, theta) / lookup(gfs, k, theta)))
     return np.column_stack(out)
 
 
@@ -319,9 +322,11 @@ FEATURE_BLOCKS = {                      # token -> builder; appended after the g
 
 
 def features(data: dict, feature_set: str = "gfs") -> np.ndarray:
-    """feature_set: "gfs" followed by any of "+location", "+fetch", "+history-bands" (see the module docstring)."""
+    """feature_set: "gfs" followed by any of "+location", "+fetch", "+history-bands" (see the module docstring).
+    float32 (n, n_features)."""
     parts = feature_set.split("+")
     unknown = set(parts[1:]) - set(FEATURE_BLOCKS)
     if parts[0] != "gfs" or unknown:
         raise ValueError(f"bad feature set {feature_set!r}: 'gfs' + any of {list(FEATURE_BLOCKS)}")
-    return np.hstack([gfs_features(data)] + [build(data) for token, build in FEATURE_BLOCKS.items() if token in parts])
+    blocks = [gfs_features(data)] + [build(data) for token, build in FEATURE_BLOCKS.items() if token in parts]
+    return np.hstack([b.astype(np.float32, copy=False) for b in blocks])

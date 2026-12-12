@@ -153,14 +153,19 @@ def fit_predict(make, X_train, Y_train, X_test, times_train=None, freq=None) -> 
 
 def predict_folds(data: dict, folds: list, models: dict = MODELS) -> dict[str, np.ndarray]:
     """folds: (label, is_train, is_test) boolean masks over the rows. Returns per model the out-of-sample
-    residuals (NaN in rows that no fold tests)."""
+    residuals (float32, NaN in rows that no fold tests). Only one feature matrix is held at a time (memory of the
+    full dataset): built when the first model of its feature set trains, kept for the next model with the same set."""
     Y = targets(data)
-    X = {fs: features(data, fs) for _, fs in models.values()}
     times = data["meta"]["time"].to_numpy()
-    pred = {name: np.full(Y.shape, np.nan) for name in models}
-    for label, is_train, is_test in folds:
-        for name, (make, fs) in models.items():
-            pred[name][is_test] = fit_predict(make, X[fs][is_train], Y[is_train], X[fs][is_test],
-                                              times[is_train], data["freq"])
-        print(f"  {label}: trained on {int(is_train.sum())}, predicted {int(is_test.sum())} spectra", flush=True)
+    pred = {name: np.full(Y.shape, np.nan, np.float32) for name in models}
+    X, X_set = None, None
+    for name, (make, fs) in models.items():
+        if fs != X_set:
+            X, X_set = None, fs
+            X = features(data, fs)
+        for label, is_train, is_test in folds:
+            pred[name][is_test] = fit_predict(make, X[is_train], Y[is_train], X[is_test], times[is_train],
+                                              data["freq"])
+            print(f"  {name}, {label}: trained on {int(is_train.sum())}, predicted {int(is_test.sum())} spectra",
+                  flush=True)
     return pred

@@ -5,8 +5,8 @@ Download archived NOAA GFS-Wave forecasts (forecast pipeline)
 Run from anywhere with:
     python -m nedsurfcast.download.gfs              gridded fields (fcfg.GFSWAVE_FIELDS), runs at
                                                     fcfg.GFSWAVE_DOWNLOAD_CYCLES up to max(GFSWAVE_DOWNLOAD_LEAD_HOURS)
-    python -m nedsurfcast.download.gfs --spectra    point spectra at fcfg.GFSWAVE_SPEC_STATIONS
-    python -m nedsurfcast.download.gfs --nowcast    analyses (f000/f003) of the 06/12/18z runs
+    python -m nedsurfcast.download.gfs --spectra    point spectra at fcfg.GFSWAVE_SPEC_STATIONS, the same runs and
+                                                    lead times as the gridded fields
     python -m nedsurfcast.download.gfs --live [--issue YYYYMMDDHH]   inputs of a live forecast (forecast/predict.py)
 """
 
@@ -212,14 +212,17 @@ def parse_gfswave_spec(text: str):
     return freq, direction, times, np.array(energy), station_lines
 
 
-def download_gfswave_spectra_cycle(issue: dt.datetime, overwrite: bool = False):
-    """Point spectra of one run at fcfg.GFSWAVE_SPEC_STATIONS, lead times fcfg.GFSWAVE_LEAD_HOURS
-    -> gfswave_spec_YYYYMMDD_HHz.nc with energy (station, lead_hours, direction, frequency)."""
+def download_gfswave_spectra_cycle(issue: dt.datetime, overwrite: bool = False, leads=None):
+    """Point spectra of one run at fcfg.GFSWAVE_SPEC_STATIONS, lead times fcfg.GFSWAVE_LEAD_HOURS (or `leads`)
+    -> gfswave_spec_YYYYMMDD_HHz.nc with energy (station, lead_hours, direction, frequency).
+    An existing file is skipped only if it holds every lead time in `leads`; otherwise (e.g. an older 00z file
+    up to 72 h when 120 h is asked) it is downloaded again and replaced."""
+    leads = fcfg.GFSWAVE_LEAD_HOURS if leads is None else list(leads)
     filename = fcfg.GFSWAVE_SPEC_DIR / f"gfswave_spec_{issue:%Y%m%d}_{issue:%H}z.nc"
-    if filename.exists() and not overwrite:
-        print(f"{filename.name}: already exists and overwrite=False, skipping")
+    if not overwrite and _has_leads(filename, leads):
+        print(f"{filename.name}: already exists with all lead times and overwrite=False, skipping")
         return
-    max_lead = max(fcfg.GFSWAVE_LEAD_HOURS)
+    max_lead = max(leads)
     last_byte = _SPEC_HEADER_BYTES + (max_lead + 1) * _SPEC_STEP_BYTES - 1
 
     stations, spectra, lats, lons, depths = [], [], [], [], []
@@ -234,11 +237,11 @@ def download_gfswave_spectra_cycle(issue: dt.datetime, overwrite: bool = False):
             freq, direction, times, energy, station_lines = parse_gfswave_spec(r.text)
             if not times or times[0] != issue:
                 raise ValueError(f"{station}: first time {times[:1]} is not the issue time {issue}")
-            leads = [int((t - issue).total_seconds() // 3600) for t in times]
-            out = np.full((len(fcfg.GFSWAVE_LEAD_HOURS), _SPEC_ND, _SPEC_NF), np.nan, dtype=np.float32)
-            for k, h in enumerate(fcfg.GFSWAVE_LEAD_HOURS):
-                if h in leads:
-                    out[k] = energy[leads.index(h)]
+            file_leads = [int((t - issue).total_seconds() // 3600) for t in times]
+            out = np.full((len(leads), _SPEC_ND, _SPEC_NF), np.nan, dtype=np.float32)
+            for k, h in enumerate(leads):
+                if h in file_leads:
+                    out[k] = energy[file_leads.index(h)]
             spectra.append(out)
             name_end = station_lines[0].index("'", 1) + 1        # values after the quoted name are fixed width
             rest = station_lines[0][name_end:]
@@ -253,7 +256,7 @@ def download_gfswave_spectra_cycle(issue: dt.datetime, overwrite: bool = False):
                     {"units": "m2/Hz/rad", "long_name": "WAVEWATCH III variance density E(f, theta)"}),
          "lat": ("station", np.array(lats)), "lon": ("station", np.array(lons)),
          "depth": ("station", np.array(depths), {"units": "m"})},
-        coords={"station": stations, "lead_hours": np.array(fcfg.GFSWAVE_LEAD_HOURS),
+        coords={"station": stations, "lead_hours": np.array(leads),
                 "direction": ("direction", direction, {"units": "degree", "long_name": "nautical, going to"}),
                 "frequency": ("frequency", freq, {"units": "Hz"}),
                 "time": np.datetime64(issue, "ns")},
@@ -264,22 +267,9 @@ def download_gfswave_spectra_cycle(issue: dt.datetime, overwrite: bool = False):
     print(f"{filename.name}: {len(stations)} stations written")
 
 
-def download_gfswave_nowcast(overwrite: bool = False, max_workers: int = 4):
-    """Nowcast fields: the shortest lead times (fcfg.GFSWAVE_NOWCAST_LEAD_HOURS) of the runs at
-    fcfg.GFSWAVE_NOWCAST_CYCLES, into fcfg.GFSWAVE_NOWCAST_DIR. Together with the 00z runs this gives the
-    latest available GFS state at every 3-hourly valid time (history features of the spectrum model)."""
-    fcfg.GFSWAVE_NOWCAST_DIR.mkdir(parents=True, exist_ok=True)
-    _run_parallel(lambda issue: download_gfswave_cycle(issue, overwrite, fcfg.GFSWAVE_NOWCAST_LEAD_HOURS,
-                                                       fcfg.GFSWAVE_NOWCAST_DIR),
-                  _issue_times(fcfg.GFSWAVE_NOWCAST_CYCLES), max_workers)
-
-
 # ---------------------------------------------------------------------------
 # LIVE DATA (forecast/predict.py)
 # ---------------------------------------------------------------------------
-
-LIVE_PREVIOUS_LEADS = list(range(0, 24, 3))   # previous day's run: nowcast at 00/03z, history fallback
-
 
 def run_complete(issue: dt.datetime, lead: int = None) -> bool:
     """Whether the run is published up to `lead` (default the last of fcfg.GFSWAVE_LEAD_HOURS)."""
@@ -316,15 +306,16 @@ def _has_leads(filename, leads) -> bool:
 
 def download_live(issue: dt.datetime = None, overwrite: bool = False) -> dt.datetime:
     """Everything a live forecast from run `issue` (default: the newest complete 00z run) needs, into
-    fcfg.GFSWAVE_LIVE_DIR: the run itself, the previous day's run (LIVE_PREVIOUS_LEADS) and the previous day's
-    nowcasts (fcfg.GFSWAVE_NOWCAST_CYCLES, fcfg.GFSWAVE_NOWCAST_LEAD_HOURS) in GFSWAVE_LIVE_DIR/nowcast.
-    Files that already hold the needed lead times are kept. Returns the issue time."""
+    fcfg.GFSWAVE_LIVE_DIR: the run itself (fcfg.GFSWAVE_LEAD_HOURS) and the shortest lead times
+    (fcfg.LIVE_HISTORY_LEAD_HOURS) of the runs every fcfg.HISTORY_RUN_INTERVAL hours before it, up to
+    fcfg.LIVE_HISTORY_HOURS back (history features). Files that already hold the needed lead times are kept.
+    Returns the issue time."""
     issue = latest_issue() if issue is None else issue
-    previous = issue - dt.timedelta(days=1)
-    live, nowcast = fcfg.GFSWAVE_LIVE_DIR, fcfg.GFSWAVE_LIVE_DIR / "nowcast"
-    nowcast.mkdir(parents=True, exist_ok=True)
-    jobs = [(issue, fcfg.GFSWAVE_LEAD_HOURS, live), (previous, LIVE_PREVIOUS_LEADS, live)]
-    jobs += [(previous.replace(hour=h), fcfg.GFSWAVE_NOWCAST_LEAD_HOURS, nowcast) for h in fcfg.GFSWAVE_NOWCAST_CYCLES]
+    live = fcfg.GFSWAVE_LIVE_DIR
+    live.mkdir(parents=True, exist_ok=True)
+    back = range(fcfg.HISTORY_RUN_INTERVAL, fcfg.LIVE_HISTORY_HOURS + 1, fcfg.HISTORY_RUN_INTERVAL)
+    jobs = [(issue, fcfg.GFSWAVE_LEAD_HOURS, live)]
+    jobs += [(issue - dt.timedelta(hours=h), fcfg.LIVE_HISTORY_LEAD_HOURS, live) for h in back]
     for run, leads, out_dir in jobs:
         filename = out_dir / f"gfswave_{run:%Y%m%d}_{run:%H}z.nc"
         if not overwrite and _has_leads(filename, leads):
@@ -335,9 +326,12 @@ def download_live(issue: dt.datetime = None, overwrite: bool = False) -> dt.date
 
 
 def download_gfswave_spectra(overwrite: bool = False, max_workers: int = 4):
-    """Point spectra of every run from cfg.START_DATE to cfg.END_DATE at fcfg.GFSWAVE_SPEC_STATIONS."""
+    """Point spectra of every run from cfg.START_DATE to cfg.END_DATE at fcfg.GFSWAVE_SPEC_STATIONS, the runs
+    and lead times of the gridded download (fcfg.GFSWAVE_DOWNLOAD_CYCLES, GFSWAVE_DOWNLOAD_LEAD_HOURS). Runs
+    already on disk with fewer lead times are downloaded again."""
     fcfg.GFSWAVE_SPEC_DIR.mkdir(parents=True, exist_ok=True)
-    _run_parallel(lambda issue: download_gfswave_spectra_cycle(issue, overwrite), _issue_times(), max_workers)
+    _run_parallel(lambda issue: download_gfswave_spectra_cycle(issue, overwrite, fcfg.GFSWAVE_DOWNLOAD_LEAD_HOURS),
+                  _issue_times(fcfg.GFSWAVE_DOWNLOAD_CYCLES), max_workers)
 
 
 if __name__ == '__main__':
@@ -345,7 +339,6 @@ if __name__ == '__main__':
 
     ap = argparse.ArgumentParser(description="Download archived GFS-Wave forecasts")
     ap.add_argument("--spectra", action="store_true", help="download the point spectra instead of the gridded fields")
-    ap.add_argument("--nowcast", action="store_true", help="download the nowcast fields (06/12/18z f000/f003)")
     ap.add_argument("--live", action="store_true", help="download what a live forecast needs (newest 00z run)")
     ap.add_argument("--issue", help="with --live: issue time YYYYMMDDHH instead of the newest run")
     args = ap.parse_args()
@@ -353,7 +346,5 @@ if __name__ == '__main__':
         download_live(dt.datetime.strptime(args.issue, "%Y%m%d%H") if args.issue else None)
     elif args.spectra:
         download_gfswave_spectra()
-    elif args.nowcast:
-        download_gfswave_nowcast()
     else:
         download_gfswave()

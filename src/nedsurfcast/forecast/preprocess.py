@@ -6,36 +6,36 @@ Archived GFS-Wave forecasts (wind sea + swell 1-3 partitions and bulk fields) at
 the measured buoy spectrum at every valid time. The spectrum correction model (forecast/load_data.py,
 forecast/models.py) learns the buoy spectrum from the GFS spectrum rebuilt from its partitions:
 
-    1. GFS runs (00z, lead times fcfg.GFSWAVE_LEAD_HOURS) in cfg.DATE_RANGE
+    1. GFS runs (fcfg.GFSWAVE_CYCLES, lead times fcfg.GFSWAVE_LEAD_HOURS) in cfg.DATE_RANGE
     2. per station the nearest sea cell (partitions) and the sea cells around it (bilinear bulk fields)
     3. buoy spectra averaged over +-BUOY_SPECTRA_WINDOW at every GFS valid time, and the GFS spectrum rebuilt
        from the partitions (JONSWAP per partition) on the same frequency bins at every run, lead and station
 
 Zarr groups (one store, fcfg.PARTITION_ZARR):
-    grid           (time, lead_hours, [swell_partition,] lat, lon)  GFS fields, unmerged, + sea_mask
+    sea_mask       (lat, lon)        GFS's sea cells (where HTSGW exists): the stations' GFS cells and GFS's
+                                     0.25 deg coastline (gfs_distance_to_land)
     stations       (station,)        position, nearest sea cell, validation group
-    station_times  (time, lead_hours, station)   bulk context at the station: HTSGW, wind (bilinear),
-                                                 PERPW/DIRPW (nearest), buoy Hm0, whether a spectrum exists
+    station_times  (time, lead_hours, station[, partition])   bulk context at the station: HTSGW, wind
+                                     (bilinear), PERPW/DIRPW (nearest), the GFS partitions at the nearest cell
+                                     (wind sea, swell 1-3: hs, tp, dir), buoy Hm0, whether a spectrum exists
     spectra        (time, lead_hours, station, freq)   averaged buoy spectrum (energy, direction, spread)
     gfs_rebuilt    (time, lead_hours, station, freq)   the GFS spectrum rebuilt from its partitions at the
                                      nearest cell (JONSWAP per partition with fcfg.GFS_SPECTRUM_SHAPE,
                                      rebuild_spectra), at EVERY run/lead/station, also without a buoy spectrum:
-                                     the model input and the history features
+                                     the model input and the history features (forecast/load_data.py: the
+                                     spectrum at earlier valid times, from the same run or an earlier run)
     gfs_station_spectra (time, lead_hours, station, freq)   GFS's own point spectra at K133/EPL3
-    gfs_nowcast    (valid_time, station, freq)   rebuilt spectrum of the latest GFS state (f000/f003 of the
-                                     00/06/12/18z runs): history features before the issue time
     station_location (station, [direction])   depth at the buoy and per coming-from direction the over-water
                                      distance to land (EMODnet DTM and GFS's 0.25 deg coastline) and the mean
                                      depth along the ray: location and fetch features (forecast/load_data.py)
 
-Outside the zarr, fcfg.FORECAST_STATIC_FILE (section 8, kept in git): the stations, their GFS cells and
+Outside the zarr, fcfg.FORECAST_STATIC_FILE (section 7, kept in git): the stations, their GFS cells and
 station_location in one small file, so live forecasts (forecast/predict.py) run without the zarr.
 
 `time` is the issue time; valid_time = time + lead_hours. Model inputs and targets are not stored:
 forecast/load_data.py builds them from these groups.
 
-Run from anywhere with: python -m nedsurfcast.forecast.preprocess [--station-spectra | --nowcast | --location |
-                                                                   --forecast-static]
+Run from anywhere with: python -m nedsurfcast.forecast.preprocess [--station-spectra | --location | --forecast-static]
 """
 
 import json
@@ -54,7 +54,7 @@ from nedsurfcast.download.bathymetry import download_bathymetry
 from nedsurfcast.forecast import config as fcfg
 
 GRID_STEP = 0.25            # deg, GFS global.0p25
-# Station location (section 7): rays from every station in every direction over the EMODnet DTM
+# Station location (section 6): rays from every station in every direction over the EMODnet DTM
 # (download/bathymetry.py)
 N_DIRECTIONS = 360                   # 1 deg
 RAY_STEP_KM = 0.5                    # finer than the grid, so narrow dunes/islands are not stepped over
@@ -62,6 +62,7 @@ RAY_MAX_KM = 500.0                   # longer rays (or leaving the DTM) count as
 RAY_DEPTH_KM = 50.0                  # mean depth over the first part of the ray
 MIN_DEPTH = 1.0                      # m; floor for depths (buoys near the surf zone, DTM noise)
 KM_PER_DEG = 111.195
+PARTITIONS = ["wind_sea", "swell_1", "swell_2", "swell_3"]     # order of the partitions in extract_gfs_cells
 CFGRIB_NAMES = {"WVHGT": "shww", "WVPER": "mpww", "WVDIR": "wvdir", "SWELL": "shts", "SWPER": "mpts",
                 "SWDIR": "swdir", "HTSGW": "swh", "PERPW": "perpw", "DIRPW": "dirpw", "UGRD": "u", "VGRD": "v"}
 
@@ -69,11 +70,6 @@ CFGRIB_NAMES = {"WVHGT": "shww", "WVPER": "mpww", "WVDIR": "wvdir", "SWELL": "sh
 # ---------------------------------------------------------------------------
 # 1. GFS FORECAST RUNS
 # ---------------------------------------------------------------------------
-
-def gfs_field_names() -> list[str]:
-    # "HTSGW:surface" -> "HTSGW"; "SWELL:1/2/3 in sequence" -> one "SWELL" with a swell_partition dimension
-    return list(dict.fromkeys(field.split(":")[0] for field in fcfg.GFSWAVE_FIELDS))
-
 
 def gfs_files() -> list:
     """Downloaded runs (gfswave_YYYYMMDD_HHz.nc) with an issue time in cfg.DATE_RANGE at fcfg.GFSWAVE_CYCLES
@@ -88,20 +84,11 @@ def gfs_files() -> list:
     return files
 
 
-def load_gfs_runs() -> xr.Dataset:
-    """All runs in cfg.DATE_RANGE stacked along issue time -> (time, lead_hours, [swell_partition,] lat, lon),
-    lead times fcfg.GFSWAVE_LEAD_HOURS (the files may hold more: fcfg.GFSWAVE_DOWNLOAD_LEAD_HOURS)."""
-    runs = [xr.open_dataset(f, chunks={}) for f in gfs_files()]
-    runs = [r.sel(lead_hours=[h for h in fcfg.GFSWAVE_LEAD_HOURS if h in r["lead_hours"].values]) for r in runs]
-    ds = xr.concat(runs, dim="time", join="outer")   # outer: a run missing some lead times gets NaN there
-    ds = ds.drop_vars([c for c in ("orderedSequenceData",) if c in ds.coords])
-    ds = ds.rename({k: v for k, v in fcfg.GFSWAVE_VAR_NAMES.items() if k in ds.data_vars})
-    ds = ds.sortby("time")
-
-    missing = [v for v in gfs_field_names() if v not in ds.data_vars]
-    if missing:
-        raise ValueError(f"{missing} are in GFSWAVE_FIELDS but not in the downloaded runs; download again with overwrite=True")
-    return ds[gfs_field_names()]
+def gfs_sea_mask(filename) -> xr.DataArray:
+    """GFS's sea cells (lat, lon): where HTSGW exists at the first lead time of a run."""
+    with xr.open_dataset(filename) as ds:
+        mask = ds[CFGRIB_NAMES["HTSGW"]].isel(lead_hours=0).notnull().load()
+    return mask.drop_vars([c for c in mask.coords if c not in ("lat", "lon")]).rename("sea_mask")
 
 
 # ---------------------------------------------------------------------------
@@ -155,15 +142,17 @@ def extract_gfs_cells(files, cells: list[tuple[float, float]]) -> xr.Dataset:
     return xr.concat(runs, "time")
 
 
-def rebuild_spectra(parts: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """GFS partitions (..., 4, 3) with (hs, tp, dir), partition 0 = wind sea -> the spectrum rebuilt from them
-    on frequencies f: energy (m2/Hz) and energy-weighted mean direction (deg, coming from), (..., n_freq),
-    float32. Each partition gets a JONSWAP shape (fcfg.GFS_SPECTRUM_SHAPE, common.partition.shape_parameters);
-    absent partitions (NaN or 0 m) are skipped: all 0 m (flat calm) gives a zero spectrum, all NaN (missing run
-    or lead time) a NaN spectrum."""
+def rebuild_spectra(parts: np.ndarray, htsgw: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """GFS partitions (..., 4, 3) with (hs, tp, dir), partition 0 = wind sea, and HTSGW (...) at the same cell
+    -> the spectrum rebuilt from them on frequencies f: energy (m2/Hz) and energy-weighted mean direction (deg,
+    coming from), (..., n_freq), float32. Each partition gets a JONSWAP shape (fcfg.GFS_SPECTRUM_SHAPE,
+    common.partition.shape_parameters); absent partitions (NaN or 0 m) are skipped.
+    HTSGW tells a calm sea from missing data: in a near-flat sea (HTSGW below ~0.1 m) GFS reports no partitions
+    at all, which gives a zero spectrum; only where HTSGW is missing too (missing run or lead time) the spectrum
+    is NaN."""
     p = parts.reshape(-1, 4, 3)
     present = np.isfinite(p[:, :, :2]).all(-1) & (np.nan_to_num(p[:, :, 0]) > 0)
-    missing = ~np.isfinite(p[:, :, 0]).any(1)
+    missing = ~np.isfinite(np.asarray(htsgw, float).reshape(-1))
     i, j = np.nonzero(present)
     hs, fp, rad = p[i, j, 0], 1 / p[i, j, 1], np.deg2rad(p[i, j, 2])
     gamma, n = shape_parameters(fp, fcfg.GFS_SPECTRUM_SHAPE)
@@ -204,13 +193,11 @@ def buoy_hm0(averaged: xr.Dataset) -> np.ndarray:
 
 
 def build_station_dataset() -> dict[str, xr.Dataset]:
-    """GFS runs in cfg.DATE_RANGE and the buoy spectra at their valid times -> the zarr groups grid, stations,
-    station_times, spectra and gfs_rebuilt (module docstring)."""
+    """GFS runs in cfg.DATE_RANGE and the buoy spectra at their valid times -> the zarr groups sea_mask,
+    stations, station_times, spectra and gfs_rebuilt (module docstring)."""
     files = gfs_files()
-    gfs = load_gfs_runs()
-    sea_mask = gfs["HTSGW"].isel(time=0, lead_hours=0).notnull().compute()
-    sea_mask = sea_mask.drop_vars([c for c in sea_mask.coords if c not in ("lat", "lon")])
-    print(f"GFS: {gfs.sizes['time']} runs x {gfs.sizes['lead_hours']} lead times, fields {list(gfs.data_vars)}")
+    sea_mask = gfs_sea_mask(files[0])
+    print(f"GFS: {len(files)} runs at {fcfg.GFSWAVE_CYCLES}z, sea mask {dict(sea_mask.sizes)}")
 
     # stations with spectra in the period
     stations = {}
@@ -234,13 +221,15 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
     valid = pts["valid_time"].values                                    # (time, lead)
     valid_times = np.unique(valid.ravel())
     n_time, n_lead = valid.shape
+    print(f"GFS: {n_time} runs x {n_lead} lead times read")
     hs, tp, dr = pts["hs"].values, pts["tp"].values, pts["dir"].values      # (time, lead, cell, partition)
 
     # GFS spectrum rebuilt from the partitions at each station's nearest cell, every run and lead time
     f_buoy, f_sel = spectrum_freqs()
     f_spec = f_buoy[f_sel]
     near_cells = [cell_index[stations[st]["nearest"]] for st in names]
-    gfs_energy, gfs_direction = rebuild_spectra(np.stack([hs, tp, dr], -1)[:, :, near_cells], f_spec)
+    parts = np.stack([hs, tp, dr], -1)[:, :, near_cells]                # (time, lead, station, partition, 3)
+    gfs_energy, gfs_direction = rebuild_spectra(parts, pts["htsgw"].values[:, :, near_cells], f_spec)
 
     station_times = {v: np.full((n_time, n_lead, len(names)), np.nan)
                      for v in ("gfs_htsgw", "gfs_u10", "gfs_v10", "gfs_perpw", "gfs_dirpw", "buoy_hm0")}
@@ -267,11 +256,7 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
         print(f"{st}: {int(np.isfinite(station_times['buoy_hm0'][:, :, k]).sum())} run/lead times with a buoy spectrum")
 
     coords_tl = {"time": pts.time.values, "lead_hours": pts.lead_hours.values}
-    out = {}
-
-    grid = gfs.copy()
-    grid["sea_mask"] = sea_mask
-    out["grid"] = grid
+    out = {"sea_mask": sea_mask.to_dataset()}
 
     near_lat = np.array([stations[st]["nearest"][0] for st in names])
     near_lon = np.array([stations[st]["nearest"][1] for st in names])
@@ -286,11 +271,16 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
         "station_name": ("station", np.array([stations[st]["spectra"].attrs.get("station_name", "") for st in names])),
     }, coords={"station": names})
 
+    dims_p = ("time", "lead_hours", "station", "partition")
     out["station_times"] = xr.Dataset(
         {v: (("time", "lead_hours", "station"), a) for v, a in station_times.items()} |
         {"valid_time": (("time", "lead_hours"), valid), "has_buoy": (("time", "lead_hours", "station"),
-                                                                     np.isfinite(station_times["buoy_hm0"]))},
-        coords=coords_tl | {"station": names})
+                                                                     np.isfinite(station_times["buoy_hm0"])),
+         "gfs_part_hs": (dims_p, parts[..., 0], {"units": "m", "long_name": "GFS partition height, nearest cell"}),
+         "gfs_part_tp": (dims_p, parts[..., 1], {"units": "s", "long_name": "GFS partition mean period"}),
+         "gfs_part_dir": (dims_p, parts[..., 2], {"units": "degree", "long_name": "GFS partition direction, "
+                                                  "coming from"})},
+        coords=coords_tl | {"station": names, "partition": PARTITIONS})
 
     out["spectra"] = xr.Dataset(
         {v: (("time", "lead_hours", "station", "freq"), a) for v, a in spectra_out.items()},
@@ -329,8 +319,6 @@ def save(groups: dict[str, xr.Dataset]):
         ds = ds.copy()
         for v in ds.variables:
             ds[v].encoding = {}            # netCDF encodings are not valid for Zarr
-        if name == "grid":
-            ds = ds.chunk({"time": 8, **{d: -1 for d in ds.dims if d != "time"}})
         ds.attrs = attrs
         ds.to_zarr(str(fcfg.PARTITION_ZARR), group=name, mode="a" if fcfg.PARTITION_ZARR.exists() else "w")
         print(f"  wrote group {name}: {dict(ds.sizes)}")
@@ -432,63 +420,7 @@ def append_gfs_station_spectra():
 
 
 # ---------------------------------------------------------------------------
-# 6. GFS NOWCAST: REBUILT SPECTRA OF THE LATEST GFS STATE
-# ---------------------------------------------------------------------------
-
-def _cell_parts(cell: xr.Dataset) -> np.ndarray:
-    """GFS fields at one or more cells (no lat/lon dims) -> (..., partition, hs/tp/dir), partition 0 = wind sea."""
-    return np.stack([np.concatenate([cell[w].values[..., None], cell[sw].transpose(..., "swell_partition").values], -1)
-                     for w, sw in (("WVHGT", "SWELL"), ("WVPER", "SWPER"), ("WVDIR", "SWDIR"))], -1)
-
-
-def rebuild_gfs_nowcast() -> xr.Dataset:
-    """Rebuilt GFS spectrum of the latest GFS state at every 3-hourly valid time and station: f000 of the
-    00/06/12/18z runs, f003 in between (00z runs from the grid, the others from fcfg.GFSWAVE_NOWCAST_DIR).
-    Used for history features before the issue time, instead of the previous day's forecast."""
-    stations = load("stations").load()
-    grid = load("grid")
-    f_buoy, f_sel = spectrum_freqs()
-    f = f_buoy[f_sel]
-    names = list(stations.station.values)
-    lats = xr.DataArray(stations["nearest_lat"].values, dims="station")
-    lons = xr.DataArray(stations["nearest_lon"].values, dims="station")
-    fields = ["WVHGT", "WVPER", "WVDIR", "SWELL", "SWPER", "SWDIR"]
-    leads = fcfg.GFSWAVE_NOWCAST_LEAD_HOURS
-
-    def collect(ds):            # (time, lead_hours, ...) -> valid times and partitions (rows, station, 4, 3)
-        pts = ds[fields].sel(lead_hours=leads).sel(lat=lats, lon=lons).load()
-        valid = (pts["time"].values[:, None] + pts["lead_hours"].values[None, :].astype("timedelta64[h]")).ravel()
-        p = _cell_parts(pts.transpose("time", "lead_hours", "station", ...))
-        return valid, p.reshape(-1, len(names), 4, 3)          # (rows, station, partition, hs/tp/dir)
-
-    pieces = [collect(grid)]
-    start, end = pd.Timestamp(cfg.START_DATE), pd.Timestamp(cfg.END_DATE)
-    files = [fl for fl in sorted(fcfg.GFSWAVE_NOWCAST_DIR.glob("gfswave_[0-9]*_[0-9][0-9]z.nc"))
-             if start <= pd.to_datetime(fl.stem.split("_")[1]) < end]
-    if not files:
-        raise FileNotFoundError(f"No nowcast runs in {fcfg.GFSWAVE_NOWCAST_DIR}; "
-                                "run python -m nedsurfcast.download.gfs --nowcast")
-    for fl in files:
-        with xr.open_dataset(fl) as ds:
-            ds = ds.rename({k: v for k, v in fcfg.GFSWAVE_VAR_NAMES.items() if k in ds.data_vars})
-            pieces.append(collect(ds.expand_dims("time")))
-    valid = np.concatenate([v for v, _ in pieces])
-    parts = np.concatenate([p for _, p in pieces])
-    valid, first = np.unique(valid, return_index=True)          # sorted; the runs do not overlap
-    e, d = rebuild_spectra(parts[first], f)                      # (valid_time, station, freq)
-    print(f"  nowcast: {len(files)} extra runs, {len(valid)} valid times, "
-          f"{np.isfinite(e).all(-1).mean():.1%} of (valid time, station) present")
-    return xr.Dataset(
-        {"energy": (("valid_time", "station", "freq"), e, {"units": "m2/Hz"}),
-         "direction": (("valid_time", "station", "freq"), d,
-                       {"units": "degree", "long_name": "mean direction per bin, coming from"})},
-        coords={"valid_time": valid, "station": names, "freq": f},
-        attrs={"description": "GFS spectrum rebuilt from the latest run (f000/f003) at every valid time and station",
-               "gfs_spectrum_shape": json.dumps(fcfg.GFS_SPECTRUM_SHAPE)})
-
-
-# ---------------------------------------------------------------------------
-# 7. STATION LOCATION: bathymetry and exposure per direction (feature tokens "location"/"fetch")
+# 6. STATION LOCATION: bathymetry and exposure per direction (feature tokens "location"/"fetch")
 # ---------------------------------------------------------------------------
 
 def _sample(elev: xr.DataArray, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
@@ -523,7 +455,7 @@ def _rays(elev: xr.DataArray, lat: float, lon: float) -> tuple[np.ndarray, np.nd
 def gfs_distance_to_land(lats, lons) -> np.ndarray:
     """Over-water distance to land per direction (n, N_DIRECTIONS) as GFS sees it: rays from the given GFS
     cells over the 0.25 deg GFS sea mask (an approximation of the coastline of GFS-Wave's model grids)."""
-    sea = load("grid")["sea_mask"].load()
+    sea = load("sea_mask")["sea_mask"].load()
     elev = xr.where(sea, -1.0, 1.0)                     # same convention as the DTM: land >= 0
     return np.array([_rays(elev, lat, lon)[2] for lat, lon in zip(lats, lons)])
 
@@ -573,11 +505,6 @@ def _append_group(name: str, ds: xr.Dataset):
     print(f"  wrote group {name}: {dict(ds.sizes)}")
 
 
-def append_gfs_nowcast():
-    """(Re)build the group gfs_nowcast (history features of the spectrum model before the issue time)."""
-    _append_group("gfs_nowcast", rebuild_gfs_nowcast())
-
-
 def append_station_location():
     """(Re)build the group station_location (location and fetch features of the spectrum model)."""
     ds = build_station_location()
@@ -590,7 +517,7 @@ def append_station_location():
 
 
 # ---------------------------------------------------------------------------
-# 8. STATIC FILE FOR LIVE FORECASTS (forecast/predict.py without the zarr)
+# 7. STATIC FILE FOR LIVE FORECASTS (forecast/predict.py without the zarr)
 # ---------------------------------------------------------------------------
 
 MAX_CORNERS = 4
@@ -608,7 +535,7 @@ def export_forecast_static(path=None) -> xr.Dataset:
     path = Path(path or fcfg.FORECAST_STATIC_FILE)
     st = load("stations").load()
     loc = load("station_location").load()
-    sea_mask = load("grid")["sea_mask"].load()
+    sea_mask = load("sea_mask")["sea_mask"].load()
     names = [s for s in st["station"].values if s in fcfg.RWS_SPECTRA_STATIONS]
     corner_lat, corner_lon, corner_w = (np.full((len(names), MAX_CORNERS), np.nan) for _ in range(3))
     for k, s in enumerate(names):
@@ -655,20 +582,16 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Build the forecast dataset (all groups unless a flag is given)")
     ap.add_argument("--station-spectra", action="store_true",
                     help="only (re)build the gfs_station_spectra group in the existing dataset")
-    ap.add_argument("--nowcast", action="store_true",
-                    help="only (re)build the gfs_nowcast group in the existing dataset")
     ap.add_argument("--location", action="store_true",
                     help="only (re)build the station_location group in the existing dataset")
     ap.add_argument("--forecast-static", action="store_true",
                     help="only (re)write the static file of the live forecasts (fcfg.FORECAST_STATIC_FILE)")
     args = ap.parse_args()
-    everything = not (args.station_spectra or args.nowcast or args.location or args.forecast_static)
+    everything = not (args.station_spectra or args.location or args.forecast_static)
     if everything:
         save(build_station_dataset())
     if everything or args.station_spectra:
         append_gfs_station_spectra()
-    if everything or args.nowcast:
-        append_gfs_nowcast()
     if everything or args.location:
         append_station_location()
     if everything or args.location or args.forecast_static:

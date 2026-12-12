@@ -34,14 +34,13 @@ BANDS = {"< 6 s": (1 / 6, np.inf), "6-10 s": (0.1, 1 / 6), "> 10 s": (0, 0.1)}
 def load_cases() -> dict:
     """GFS partitions at the nearest cell and the GFS point spectrum, for every run, lead and point station."""
     point = load("gfs_station_spectra").load()
-    stations = load("stations").load()
-    grid = load("grid")
+    st_times = load("station_times")
     parts, energy, station = [], [], []
     for k, st in enumerate(point.station.values):
-        cell = grid.sel(lat=float(stations["nearest_lat"].sel(station=st)),
-                        lon=float(stations["nearest_lon"].sel(station=st))).load()
-        p = np.stack([np.concatenate([cell[w].values[..., None], np.moveaxis(cell[s].values, 2, -1)], -1)
-                      for w, s in (("WVHGT", "SWELL"), ("WVPER", "SWPER"), ("WVDIR", "SWDIR"))], -1)
+        cell = st_times[["gfs_part_hs", "gfs_part_tp", "gfs_part_dir"]].sel(station=st).load()
+        cell = cell.sel(time=point["time"].values, lead_hours=point["lead_hours"].values)
+        p = np.stack([cell[v].transpose("time", "lead_hours", "partition").values
+                      for v in ("gfs_part_hs", "gfs_part_tp", "gfs_part_dir")], -1)
         p = p.reshape(-1, 4, 3)                                          # (time * lead, partition, hs/tp/dir)
         e = point["gfs_spec_energy"].values[:, :, k].reshape(-1, point.sizes["freq"])
         ok = np.isfinite(e).all(1) & (np.nan_to_num(p[:, :, 0]) > 0).any(1)

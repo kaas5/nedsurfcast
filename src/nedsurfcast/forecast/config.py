@@ -13,10 +13,18 @@ FORECAST_DIR.mkdir(parents=True, exist_ok=True)
 """ Archived NOAA GFS-Wave (WAVEWATCH III) forecasts, s3://noaa-gfs-bdp-pds (available from 2021-03) """
 GFSWAVE_URL = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 GFSWAVE_GRID = "global.0p25"     # global.0p16 stops at 52.5N, atlocn.0p16 is the western Atlantic only
-GFSWAVE_CYCLES = [0]             # issue hours per day (0, 6, 12, 18 available)
-GFSWAVE_LEAD_HOURS = list(range(0, 73, 3))
-# The archive download (download/gfs.py) fetches more than the model uses: every run of the day up to 120 h.
-# Training (preprocess.load_gfs_runs), scoring and live forecasts still use GFSWAVE_CYCLES and GFSWAVE_LEAD_HOURS.
+#GFSWAVE_CYCLES = [0]             # issue hours per day (0, 6, 12, 18 available)
+#GFSWAVE_LEAD_HOURS = list(range(0, 73, 3))
+GFSWAVE_CYCLES = [0, 6, 12, 18]             # issue hours per day (0, 6, 12, 18 available)
+GFSWAVE_LEAD_HOURS = list(range(0, 121, 3))
+
+
+# History features (forecast/load_data.py): the GFS spectrum at earlier valid times, from the same run or, before
+# its issue time, from the earlier runs at this interval (h): the latest run covering that time
+HISTORY_RUN_INTERVAL = 6
+
+# The archive download (download/gfs.py, gridded fields and point spectra) fetches these runs and lead times. Training (forecast/preprocess.py),
+# scoring and live forecasts use GFSWAVE_CYCLES and GFSWAVE_LEAD_HOURS.
 GFSWAVE_DOWNLOAD_CYCLES = [0, 6, 12, 18]
 GFSWAVE_DOWNLOAD_LEAD_HOURS = list(range(0, 121, 3))
 # GRIB messages to keep, as "<VAR>:<level>" in the .idx files; each message is the full global field
@@ -33,11 +41,6 @@ GFSWAVE_FIELDS = [
     *[f"{var}:{n} in sequence" for n in (1, 2, 3) for var in ("SWELL", "SWPER", "SWDIR")],
 ]
 GFSWAVE_DIR = cfg.RAW_DIR / "gfswave"
-# Nowcast: the shortest lead times of the other cycles. With the 00z runs, every 3-hourly valid time gets the
-# latest GFS state (f000 at 00/06/12/18z, f003 in between). Used for the history before the issue time.
-GFSWAVE_NOWCAST_CYCLES = [6, 12, 18]
-GFSWAVE_NOWCAST_LEAD_HOURS = [0, 3]
-GFSWAVE_NOWCAST_DIR = cfg.RAW_DIR / "gfswave_nowcast"
 
 # GFS-Wave point output: full 2D spectra at a few stations (gfs.YYYYMMDD/HH/wave/station/bulls.tHHz/gfswave.<ID>.spec)
 GFSWAVE_SPEC_STATIONS = {"K13": "K133", "EURO": "EPL3"}   # GFS station -> RWS spectrum station at the same spot
@@ -109,9 +112,10 @@ SPECTRUM_MODEL_DIR = FORECAST_DIR / "spectrum_model"
 CHECKPOINT_DIR = cfg.ROOT / "checkpoints"
 
 """ Live forecasts (download/gfs.py --live, forecast/predict.py) """
-# the newest 00z run, the previous day's 00z run (f000-f021: nowcast at 00/03z and history fallback) and the
-# previous day's 06/12/18z nowcasts (GFSWAVE_NOWCAST_LEAD_HOURS) in GFSWAVE_LIVE_DIR/nowcast; same file
-# format as the archive, separate folder
+# the newest 00z run and the shortest lead times (LIVE_HISTORY_LEAD_HOURS) of the runs before it, up to
+# LIVE_HISTORY_HOURS back (history features); same file format as the archive, separate folder
+LIVE_HISTORY_LEAD_HOURS = [0, 3]
+LIVE_HISTORY_HOURS = 24                       # = the longest lag of load_data.HISTORY_LAGS
 GFSWAVE_LIVE_DIR = cfg.RAW_DIR / "gfswave_live"
 FORECAST_MODEL = "cnn-hlf"                    # name in forecast/models.MODELS, loaded from CHECKPOINT_DIR
 FORECAST_MODEL_TIMESTAMP = "20261125-144439"  # pinned: its checkpoints are in git (.gitignore exception);

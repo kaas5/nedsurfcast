@@ -10,14 +10,18 @@ fair question is whether the corrected spectrum beats GFS's own forecast:
 
 Folds (scoring.point_station_folds): station k is tested on the alternating ~monthly blocks k, k + n, ...,
 trained without its station group and without its test blocks (+- scoring.TEST_GAP_HOURS). Scored over lead
-times >= scoring.EVAL_MIN_LEAD on the spectra where the point spectrum exists. The rebuilt GFS spectrum (the
+times >= scoring.EVAL_MIN_LEAD on the spectra where the point spectrum exists (the runs and lead times of
+download/gfs.py --spectra, after preprocess.py --station-spectra). The rebuilt GFS spectrum (the
 model input) is shown as well.
 
 Printed: skill per model (both stations pooled, and per station), with 95% bootstrap intervals over forecast
-runs, and per lead time; plus the RMSE against the buoy. Tables in fcfg.SPECTRUM_MODEL_DIR/gfs_point_*.csv.
+runs, and per lead time; plus the RMSE against the buoy. The same text is saved to
+fcfg.SPECTRUM_MODEL_DIR/gfs_point_results.txt.
 
 Run from anywhere with: python -m nedsurfcast.forecast.train_vs_gfs_point [--models NAME ...]
 """
+
+from datetime import datetime
 
 import numpy as np
 
@@ -42,7 +46,9 @@ def run(models: dict = MODELS):
     rows = data["has_point"] & (m["lead_hours"].to_numpy() >= EVAL_MIN_LEAD)
     for p in pred.values():
         rows &= np.isfinite(p).all(1)
-    print(f"\nScoring {int(rows.sum())} spectra (lead times >= {EVAL_MIN_LEAD} h, {m.loc[rows, 'time'].nunique()} runs)")
+    scored = (f"Scoring {int(rows.sum())} spectra (lead times >= {EVAL_MIN_LEAD} h, {m.loc[rows, 'time'].nunique()} "
+              f"runs, stations {sorted(np.unique(station[rows]))})")
+    print(f"\n{scored}")
 
     sets = {BASELINE: (data["point_energy"], data["point_direction"]),
             RECONSTRUCTION: (data["gfs_energy"], data["gfs_direction"])}
@@ -55,25 +61,24 @@ def run(models: dict = MODELS):
     leads = by_lead(sets, data, rows, "skill", BASELINE)
 
     setup_pandas()
-    print(f"\nRMSE against the buoy, stations pooled (lower is better):")
-    print(formatted(rmse.droplevel("group"), "rmse").to_string())
-    print(f"\nSkill per station vs the {BASELINE}:")
-    print(formatted(skill_st.drop(index=BASELINE, level="spectrum"), "skill").to_string())
-    print(f"\nSkill vs the {BASELINE} per lead time:")
-    print(leads.drop(index=BASELINE).map(lambda v: f"{v:+.1%}").to_string())
-    print(f"\nSkill vs the {BASELINE}, 95% bootstrap interval over forecast runs:")
-    print(boot.to_string())
-    print(f"\nSkill vs the {BASELINE} (1 - RMSE / RMSE_point), stations pooled:")
-    print(formatted(skill.droplevel("group").drop(index=BASELINE), "skill").to_string())
+    tables = [
+        ("RMSE against the buoy, stations pooled (lower is better)", formatted(rmse.droplevel("group"), "rmse")),
+        (f"Skill per station vs the {BASELINE}", formatted(skill_st.drop(index=BASELINE, level="spectrum"), "skill")),
+        (f"Skill vs the {BASELINE} per lead time", leads.drop(index=BASELINE).map(lambda v: f"{v:+.1%}")),
+        (f"Skill vs the {BASELINE}, 95% bootstrap interval over forecast runs", boot),
+        (f"Skill vs the {BASELINE} (1 - RMSE / RMSE_point), stations pooled",
+         formatted(skill.droplevel("group").drop(index=BASELINE), "skill")),
+    ]
+    text = "\n\n".join(f"{title}:\n{table.to_string()}" for title, table in tables)
+    print(f"\n{text}")
 
     out = fcfg.SPECTRUM_MODEL_DIR
     out.mkdir(parents=True, exist_ok=True)
-    skill.droplevel("group").to_csv(out / "gfs_point_skill.csv")
-    skill_st.to_csv(out / "gfs_point_skill_per_station.csv")
-    rmse.droplevel("group").to_csv(out / "gfs_point_rmse.csv")
-    boot.to_csv(out / "gfs_point_bootstrap.csv")
-    leads.to_csv(out / "gfs_point_by_lead.csv")
-    print(f"\nTables saved to {out} (gfs_point_*.csv)")
+    path = out / "gfs_point_results.txt"
+    header = (f"Corrected spectra vs the {BASELINE} ({datetime.now():%Y-%m-%d %H:%M}), models: {list(models)}\n"
+              f"{scored}\n\n")
+    path.write_text(header + text + "\n", encoding="utf-8")
+    print(f"\nTables saved to {path}")
     return skill, skill_st
 
 

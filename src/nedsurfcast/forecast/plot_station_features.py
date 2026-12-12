@@ -2,7 +2,7 @@
 Plot the depth and fetch distance of every station
 ====================================================
 
-The location table of the stations (group station_location, forecast/preprocess.py section 7) as one polar panel
+The location table of the stations (group station_location, forecast/preprocess.py section 6) as one polar panel
 per station: the over-water distance to land per coming-from direction (fetch), on the real coastline (EMODnet
 DTM) and on GFS's 0.25 deg coastline, with the depth at the buoy in the panel title. Directions are on a compass
 (north up, clockwise); a ray of RAY_MAX_KM means open sea.
