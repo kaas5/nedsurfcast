@@ -22,7 +22,7 @@ DOMAIN = dict(lon=slice(-4, 9), lat=slice(62, 51))  # note: lat often descending
 
 # Period of the measured RWS wave spectra (the RWsOS API keeps about one year; values start 2025-10-31).
 # The nowcast data (ERA5, CMEMS, buoys in data/raw) was downloaded for 2024-01-01 .. 2025-01-01.
-START_DATE = dt.datetime(2026, 8, 1) #dt.datetime(2025, 11, 1)
+START_DATE = dt.datetime(2025, 11, 1) #dt.datetime(2025, 11, 1)
 END_DATE = dt.datetime(2026, 12, 9)
 DATE_RANGE = slice(START_DATE, END_DATE)
 
