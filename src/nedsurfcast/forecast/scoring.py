@@ -7,7 +7,8 @@ blocks. A fold tests a held-out station group inside its test blocks and trains 
 those blocks and TEST_GAP_HOURS around them (forecasts up to the longest lead time of neighbouring runs share valid times, plus
 a day against autocorrelation). Alternating blocks keep every season in training.
     point_station_folds   the stations with a GFS point spectrum: station k tests blocks k, k + n, ...
-    station_group_folds   every station group twice: on the even and on the odd blocks
+    station_group_folds   every station group twice: on the even and on the odd blocks (or only one of them:
+                          forecast/tune_cnn.py tunes on the even blocks, the odd ones are left for evaluation)
 fcfg.TRAIN_ONLY_STATIONS train in every fold (outside its held-out blocks) but are never tested or scored.
 
 Metrics, per spectrum compared with the measured (averaged buoy) spectrum, columns METRICS:
@@ -74,8 +75,9 @@ def point_station_folds(data: dict) -> list[tuple[str, np.ndarray, np.ndarray]]:
     return folds
 
 
-def station_group_folds(data: dict) -> list[tuple[str, np.ndarray, np.ndarray]]:
+def station_group_folds(data: dict, parities=(0, 1)) -> list[tuple[str, np.ndarray, np.ndarray]]:
     """Two folds per station group (even and odd blocks), each holding out the group and its test blocks.
+    parities: which of them, (0,) only the even blocks, (1,) only the odd ones.
     fcfg.TRAIN_ONLY_STATIONS are never tested (no fold of their own, left out of the test rows) but train in
     every fold that does not hold out their group."""
     m = data["meta"]
@@ -86,6 +88,8 @@ def station_group_folds(data: dict) -> list[tuple[str, np.ndarray, np.ndarray]]:
     for g in np.unique(groups[testable]):
         names = "/".join(sorted(np.unique(station[(groups == g) & testable])))
         for k, (in_block, near_block) in enumerate(blocks):
+            if k not in parities:
+                continue
             folds.append((f"{names} {('even', 'odd')[k]} months", (groups != g) & ~near_block,
                           (groups == g) & testable & in_block))
     return folds

@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 from nedsurfcast.forecast import config as fcfg
+from nedsurfcast import config as cfg
 from nedsurfcast.forecast.preprocess import load
 
 EPS = 1e-3                      # m2/Hz added before logs and in the direction weights
@@ -56,7 +57,7 @@ def load_data() -> dict:
     stations = load("stations").load()
     assert list(reb["station"].values) == list(spec["station"].values)
 
-    use = np.isin(spec["station"].values, fcfg.RWS_SPECTRA_STATIONS)
+    use = np.isin(spec["station"].values, cfg.RWS_SPECTRA_STATIONS)
     has_gfs = np.isfinite(reb["energy"].values).all(-1)             # NaN: no partitions (missing run/lead time)
     rows = st["has_buoy"].values & use
     if (rows & ~has_gfs).any():

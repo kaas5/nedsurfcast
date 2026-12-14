@@ -33,6 +33,7 @@ train = [
     "matplotlib>=3.10.9",
     "rws-ddlpy>=0.10.0",
     "zarr<3",
+    "optuna>=5.1.0",
 ]
 
 [project.scripts]

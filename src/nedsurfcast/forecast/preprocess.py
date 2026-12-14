@@ -7,9 +7,11 @@ the measured buoy spectrum at every valid time. The spectrum correction model (f
 forecast/models.py) learns the buoy spectrum from the GFS spectrum rebuilt from its partitions:
 
     1. GFS runs (fcfg.GFSWAVE_CYCLES, lead times fcfg.GFSWAVE_LEAD_HOURS) in cfg.DATE_RANGE
-    2. per station the nearest sea cell (partitions) and the sea cells around it (bilinear bulk fields)
+    2. per station the nearest sea cell (peak period/direction, stored partitions) and the sea cells around it
+       (bilinear: bulk fields and the rebuilt spectrum)
     3. buoy spectra averaged over +-BUOY_SPECTRA_WINDOW at every GFS valid time, and the GFS spectrum rebuilt
-       from the partitions (JONSWAP per partition) on the same frequency bins at every run, lead and station
+       from the partitions (JONSWAP per partition) at each sea corner and interpolated bilinearly, on the same
+       frequency bins at every run, lead and station
 
 Zarr groups (one store, fcfg.PARTITION_ZARR):
     sea_mask       (lat, lon)        GFS's sea cells (where HTSGW exists): the stations' GFS cells and GFS's
@@ -19,9 +21,11 @@ Zarr groups (one store, fcfg.PARTITION_ZARR):
                                      (bilinear), PERPW/DIRPW (nearest), the GFS partitions at the nearest cell
                                      (wind sea, swell 1-3: hs, tp, dir), buoy Hm0, whether a spectrum exists
     spectra        (time, lead_hours, station, freq)   averaged buoy spectrum (energy, direction, spread)
-    gfs_rebuilt    (time, lead_hours, station, freq)   the GFS spectrum rebuilt from its partitions at the
-                                     nearest cell (JONSWAP per partition with fcfg.GFS_SPECTRUM_SHAPE,
-                                     rebuild_spectra), at EVERY run/lead/station, also without a buoy spectrum:
+    gfs_rebuilt    (time, lead_hours, station, freq)   the GFS spectrum rebuilt from its partitions at each
+                                     sea corner (JONSWAP per partition with fcfg.GFS_SPECTRUM_SHAPE,
+                                     rebuild_spectra) and interpolated with the bilinear weights of HTSGW
+                                     (rebuild_at_station: energy per bin, direction as a vector mean),
+                                     at EVERY run/lead/station, also without a buoy spectrum:
                                      the model input and the history features (forecast/load_data.py: the
                                      spectrum at earlier valid times, from the same run or an earlier run)
     gfs_station_spectra (time, lead_hours, station, freq)   GFS's own point spectra at K133/EPL3
@@ -167,6 +171,31 @@ def rebuild_spectra(parts: np.ndarray, htsgw: np.ndarray, f: np.ndarray) -> tupl
     return e.reshape(shape).astype(np.float32), d.reshape(shape).astype(np.float32)
 
 
+def interpolate_spectra(energy: np.ndarray, direction: np.ndarray, weights) -> tuple[np.ndarray, np.ndarray]:
+    """Spectra at the sea corners (..., corner, freq) -> the bilinear spectrum (..., freq), float32: energy per
+    bin weighted with the corner weights (linear in energy, like HTSGW), direction as the energy-weighted vector
+    mean of the corners (so 350 and 10 deg give 0, not 180). NaN if a corner is missing."""
+    w = np.asarray(weights, float)[:, None]
+    e = np.asarray(energy, float)
+    rad = np.deg2rad(np.asarray(direction, float))
+    e_out = (e * w).sum(-2)
+    es = (np.nan_to_num(e * np.sin(rad)) * w).sum(-2)                   # empty bins (direction NaN) add nothing
+    ec = (np.nan_to_num(e * np.cos(rad)) * w).sum(-2)
+    with np.errstate(invalid="ignore"):
+        d = np.where(e_out > 0, np.rad2deg(np.arctan2(es, ec)) % 360, np.nan)
+    return e_out.astype(np.float32), d.astype(np.float32)
+
+
+def rebuild_at_station(parts: np.ndarray, htsgw: np.ndarray, corners: list[int], weights,
+                       f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """GFS partitions (..., cell, 4, 3) and HTSGW (..., cell) at the grid cells -> the station's spectrum
+    (..., freq): rebuilt at each of its sea corners (indices into cell; rebuild_spectra) and interpolated with the
+    bilinear weights (interpolate_spectra), the same weights as HTSGW and wind. The partitions themselves are not
+    interpolated: neighbouring cells can number the same swell differently."""
+    e, d = rebuild_spectra(parts[..., corners, :, :], htsgw[..., corners], f)
+    return interpolate_spectra(e, d, weights)
+
+
 def _distance_km(lat1, lon1, lat2, lon2):
     # Equirectangular, accurate enough over the North Sea
     dx = (np.asarray(lon2) - lon1) * 111.32 * np.cos(np.deg2rad(lat1))
@@ -201,9 +230,9 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
 
     # stations with spectra in the period
     stations = {}
-    for st in fcfg.RWS_SPECTRA_STATIONS:
+    for st in cfg.RWS_SPECTRA_STATIONS:
         try:
-            spectra = load_spectra(fcfg.RWS_SPECTRA_DIR, st, cfg.START_DATE, cfg.END_DATE)
+            spectra = load_spectra(cfg.RWS_SPECTRA_DIR, st, cfg.START_DATE, cfg.END_DATE)
         except FileNotFoundError:
             print(f"{st}: no spectra downloaded, skipping")
             continue
@@ -224,18 +253,19 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
     print(f"GFS: {n_time} runs x {n_lead} lead times read")
     hs, tp, dr = pts["hs"].values, pts["tp"].values, pts["dir"].values      # (time, lead, cell, partition)
 
-    # GFS spectrum rebuilt from the partitions at each station's nearest cell, every run and lead time
     f_buoy, f_sel = spectrum_freqs()
     f_spec = f_buoy[f_sel]
+    parts_cells = np.stack([hs, tp, dr], -1)                             # (time, lead, cell, partition, 3)
+    htsgw_cells = pts["htsgw"].values                                    # (time, lead, cell)
     near_cells = [cell_index[stations[st]["nearest"]] for st in names]
-    parts = np.stack([hs, tp, dr], -1)[:, :, near_cells]                # (time, lead, station, partition, 3)
-    gfs_energy, gfs_direction = rebuild_spectra(parts, pts["htsgw"].values[:, :, near_cells], f_spec)
+    parts = parts_cells[:, :, near_cells]                                # (time, lead, station, partition, 3)
 
     station_times = {v: np.full((n_time, n_lead, len(names)), np.nan)
                      for v in ("gfs_htsgw", "gfs_u10", "gfs_v10", "gfs_perpw", "gfs_dirpw", "buoy_hm0")}
     spec_shape = (n_time, n_lead, len(names), len(f_spec))
     spectra_out = {v: np.full(spec_shape, np.nan, dtype=np.float32)
                    for v in ("buoy_energy", "buoy_direction", "buoy_spread")}
+    gfs_energy, gfs_direction = (np.full(spec_shape, np.nan, dtype=np.float32) for _ in range(2))
     valid_pos = np.searchsorted(valid_times, valid)                      # (time, lead) -> index in valid_times
     for k, st in enumerate(names):
         s = stations[st]
@@ -253,6 +283,8 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
             station_times[v][:, :, k] = np.einsum("tlc,c->tl", pts[src].values[:, :, corners], w)
         station_times["gfs_perpw"][:, :, k] = pts["perpw"].values[:, :, near]
         station_times["gfs_dirpw"][:, :, k] = pts["dirpw"].values[:, :, near]
+        # GFS spectrum rebuilt from the partitions at each sea corner, interpolated with the same weights
+        gfs_energy[:, :, k], gfs_direction[:, :, k] = rebuild_at_station(parts_cells, htsgw_cells, corners, w, f_spec)
         print(f"{st}: {int(np.isfinite(station_times['buoy_hm0'][:, :, k]).sum())} run/lead times with a buoy spectrum")
 
     coords_tl = {"time": pts.time.values, "lead_hours": pts.lead_hours.values}
@@ -296,7 +328,8 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
          "direction": (("time", "lead_hours", "station", "freq"), gfs_direction,
                        {"units": "degree", "long_name": "mean direction per bin, coming from"})},
         coords=coords_tl | {"station": names, "freq": f_spec},
-        attrs={"description": "GFS spectrum rebuilt from the partitions at the nearest cell, every run/lead/station"})
+        attrs={"description": "GFS spectrum rebuilt from the partitions at the sea corners around the station and "
+                              "interpolated bilinearly (as HTSGW), every run/lead/station"})
     return out
 
 
@@ -526,7 +559,7 @@ MAX_CORNERS = 4
 def export_forecast_static(path=None) -> xr.Dataset:
     """What a live forecast needs from this dataset, in one small netCDF file (fcfg.FORECAST_STATIC_FILE, kept
     in git), so forecast/predict.py runs without the zarr (e.g. in GitHub Actions). Two groups:
-        stations          per station of fcfg.RWS_SPECTRA_STATIONS: lat, lon, station_name, nearest sea cell,
+        stations          per station of cfg.RWS_SPECTRA_STATIONS: lat, lon, station_name, nearest sea cell,
                           and the bilinear sea corners and weights of station_cells (corner_lat, corner_lon,
                           corner_weight; NaN-padded to MAX_CORNERS; no sea corner -> the nearest cell, weight 1)
         station_location  the group station_location for these stations (location and fetch features)
@@ -536,7 +569,7 @@ def export_forecast_static(path=None) -> xr.Dataset:
     st = load("stations").load()
     loc = load("station_location").load()
     sea_mask = load("sea_mask")["sea_mask"].load()
-    names = [s for s in st["station"].values if s in fcfg.RWS_SPECTRA_STATIONS]
+    names = [s for s in st["station"].values if s in cfg.RWS_SPECTRA_STATIONS]
     corner_lat, corner_lon, corner_w = (np.full((len(names), MAX_CORNERS), np.nan) for _ in range(3))
     for k, s in enumerate(names):
         c = station_cells(sea_mask, float(st["lat"].sel(station=s)), float(st["lon"].sel(station=s)))
@@ -554,7 +587,8 @@ def export_forecast_static(path=None) -> xr.Dataset:
          "nearest_lon": ("station", st["nearest_lon"].sel(station=names).values),
          "corner_lat": (("station", "corner"), corner_lat), "corner_lon": (("station", "corner"), corner_lon),
          "corner_weight": (("station", "corner"), corner_w,
-                           {"long_name": "bilinear weight of the sea corner (HTSGW, wind); NaN = no corner"})},
+                           {"long_name": "bilinear weight of the sea corner (HTSGW, wind, rebuilt spectrum); "
+                                         "NaN = no corner"})},
         coords={"station": names},
         attrs={"description": "stations of the forecast dataset for live forecasts (forecast/predict.py)",
                "source": str(fcfg.PARTITION_ZARR), "created": pd.Timestamp.now(tz="UTC").isoformat(),

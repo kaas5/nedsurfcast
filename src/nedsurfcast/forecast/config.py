@@ -118,8 +118,8 @@ LIVE_HISTORY_LEAD_HOURS = [0, 3]
 LIVE_HISTORY_HOURS = 24                       # = the longest lag of load_data.HISTORY_LAGS
 GFSWAVE_LIVE_DIR = cfg.RAW_DIR / "gfswave_live"
 FORECAST_MODEL = "cnn-hlf"                    # name in forecast/models.MODELS, loaded from CHECKPOINT_DIR
-FORECAST_MODEL_TIMESTAMP = "20261125-144439"  # pinned: its checkpoints are in git (.gitignore exception);
-                                              # change both after training a new model
+FORECAST_MODEL_TIMESTAMP = "20261125-144439"  # pinned, local checkpoints (the operational model
+                                              # lives in another repo); change both after training
 # stations, their GFS cells and station_location for live forecasts without the zarr (in git;
 # python -m nedsurfcast.forecast.preprocess --forecast-static)
 FORECAST_STATIC_FILE = Path(__file__).parent / "static" / "forecast_static.nc"

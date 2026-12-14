@@ -10,14 +10,14 @@ Inputs (download/gfs.py --live, in fcfg.GFSWAVE_LIVE_DIR; the same file format a
     run at the issue time T, fcfg.GFSWAVE_LEAD_HOURS     GFS spectrum (rebuilt from the partitions) and bulk context
     runs at T - 6, 12, 18, 24 h, f000/f003               history features before T (fcfg.LIVE_HISTORY_LEAD_HOURS)
 
-Per station (preprocess sections 2 and 3): the nearest sea cell gives the partitions -> rebuilt spectrum
-(preprocess.rebuild_spectra, float32 like the zarr; the model input and the history), HTSGW and wind are
-bilinear over the sea corners, peak period and direction nearest. load_data.history_pairs_from gives the same
+Per station (preprocess sections 2 and 3): the spectrum is rebuilt from the partitions at each sea corner and
+interpolated bilinearly (preprocess.rebuild_at_station, float32 like the zarr; the model input and the history),
+HTSGW and wind are bilinear over the same sea corners, peak period and direction nearest. load_data.history_pairs_from gives the same
 history pairs as in training. Location and fetch features come from station_location (static per station).
 
 Stations, their GFS cells and station_location come from fcfg.FORECAST_STATIC_FILE (small, in git; written by
 preprocess.export_forecast_static), so no zarr is needed; without that file they are read from the zarr. The
-model is fcfg.FORECAST_MODEL at the pinned fcfg.FORECAST_MODEL_TIMESTAMP (its checkpoints are in git).
+model is fcfg.FORECAST_MODEL at the pinned fcfg.FORECAST_MODEL_TIMESTAMP (local checkpoints, not in git; the operational model lives in another repo).
 
 Output (fcfg.FORECAST_OUTPUT_DIR/forecast_YYYYMMDD_HHz.json and forecast_latest.json):
     issue_time, model, model_timestamp, created, freq (Hz), units, period_bands (Hz), stations: list of
@@ -46,9 +46,10 @@ import xarray as xr
 
 from nedsurfcast.common.partition import partition_spectrum
 from nedsurfcast.forecast import config as fcfg
+from nedsurfcast import config as cfg
 from nedsurfcast.forecast.checkpoints import load_model
 from nedsurfcast.forecast.load_data import PERIOD_BANDS, _wind_from, corrected_spectrum, features, history_pairs_from
-from nedsurfcast.forecast.preprocess import (extract_gfs_cells, load, rebuild_spectra,
+from nedsurfcast.forecast.preprocess import (extract_gfs_cells, load, rebuild_at_station,
                                              load_forecast_static, spectrum_freqs, station_cells)
 from nedsurfcast.forecast.scoring import band_hm0
 
@@ -67,7 +68,7 @@ def _run_file(run_dir: Path, issue: dt.datetime) -> Path:
 
 
 def station_setup() -> dict:
-    """Stations (fcfg.RWS_SPECTRA_STATIONS) with their nearest sea cell, bilinear sea corners and location table:
+    """Stations (cfg.RWS_SPECTRA_STATIONS) with their nearest sea cell, bilinear sea corners and location table:
     from the static file (fcfg.FORECAST_STATIC_FILE, preprocess.export_forecast_static), or, if it is missing,
     from the zarr dataset (as the static file was made)."""
     static = load_forecast_static()
@@ -76,7 +77,7 @@ def station_setup() -> dict:
         st, loc = static
         out["source"] = str(fcfg.FORECAST_STATIC_FILE)
         for s in st["station"].values:
-            if s not in fcfg.RWS_SPECTRA_STATIONS:
+            if s not in cfg.RWS_SPECTRA_STATIONS:
                 continue
             row = st.sel(station=s)
             ok = np.isfinite(row["corner_weight"].values)
@@ -88,7 +89,7 @@ def station_setup() -> dict:
             out["corners"].append([(float(a), float(o)) for a, o in zip(row["corner_lat"].values[ok],
                                                                         row["corner_lon"].values[ok])])
             out["weights"].append(row["corner_weight"].values[ok])
-        missing = set(fcfg.RWS_SPECTRA_STATIONS) - set(out["names"])
+        missing = set(cfg.RWS_SPECTRA_STATIONS) - set(out["names"])
         if missing:
             print(f"warning: stations {sorted(missing)} are not in {fcfg.FORECAST_STATIC_FILE.name}; "
                   "python -m nedsurfcast.forecast.preprocess --forecast-static")
@@ -98,7 +99,7 @@ def station_setup() -> dict:
     st = load("stations").load()
     sea_mask = load("sea_mask")["sea_mask"].load()
     out["source"] = str(fcfg.PARTITION_ZARR)
-    for s in [s for s in st["station"].values if s in fcfg.RWS_SPECTRA_STATIONS]:
+    for s in [s for s in st["station"].values if s in cfg.RWS_SPECTRA_STATIONS]:
         lat, lon = float(st["lat"].sel(station=s)), float(st["lon"].sel(station=s))
         c = station_cells(sea_mask, lat, lon)
         stored = (float(st["nearest_lat"].sel(station=s)), float(st["nearest_lon"].sel(station=s)))
@@ -124,10 +125,14 @@ def _parts(pts: xr.Dataset, cell_idx: list[int]) -> np.ndarray:
     return np.stack([pts[v].values[0][:, cell_idx] for v in ("hs", "tp", "dir")], -1)
 
 
-def _rebuilt(pts: xr.Dataset, cell_idx: list[int], f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """extract_gfs_cells output of one run -> rebuilt spectra (lead, station, freq) at the cells `cell_idx`, as in
-    the zarr group gfs_rebuilt (float32, as load_data)."""
-    return rebuild_spectra(_parts(pts, cell_idx), pts["htsgw"].values[0][:, cell_idx], f)
+def _rebuilt(pts: xr.Dataset, stations: dict, cell_index: dict, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """extract_gfs_cells output of one run -> rebuilt spectra (lead, station, freq), rebuilt at each station's sea
+    corners and interpolated with the bilinear weights, as in the zarr group gfs_rebuilt (float32, as load_data)."""
+    parts = _parts(pts, list(range(len(cell_index))))                      # (lead, cell, 4, 3)
+    htsgw = pts["htsgw"].values[0]                                         # (lead, cell)
+    out = [rebuild_at_station(parts, htsgw, [cell_index[c] for c in corners], w, f)
+           for corners, w in zip(stations["corners"], stations["weights"])]
+    return np.stack([e for e, _ in out], 1), np.stack([d for _, d in out], 1)
 
 
 def history_runs(issue: dt.datetime) -> list[dt.datetime]:
@@ -155,7 +160,7 @@ def build_inputs(issue: dt.datetime, run_dir: Path = None, stations: dict = None
         raise ValueError(f"run {issue:%Y%m%d %H}z has lead times {pts['lead_hours'].values}, expected {leads}")
     parts = _parts(pts, near)                                              # (lead, station, 4, 3)
     n_lead, n_st = parts.shape[:2]
-    gfs_e, gfs_d = _rebuilt(pts, near, f)                                   # model input, (lead, station, freq)
+    gfs_e, gfs_d = _rebuilt(pts, stations, cell_index, f)                   # model input, (lead, station, freq)
     bulk = {}
     for v, src in (("gfs_htsgw", "htsgw"), ("gfs_u10", "u10"), ("gfs_v10", "v10")):
         a = pts[src].values[0]                                             # (lead, cell)
@@ -175,7 +180,7 @@ def build_inputs(issue: dt.datetime, run_dir: Path = None, stations: dict = None
             print(f"warning: {path.name} missing, history before {issue:%Y-%m-%d %H}z from the other runs only")
             continue
         prev = extract_gfs_cells([path], cells)
-        pe, pd_ = _rebuilt(prev, near, f)
+        pe, pd_ = _rebuilt(prev, stations, cell_index, f)
         for j, h in enumerate(prev["lead_hours"].values):
             if h in leads:
                 e_all[jt, list(leads).index(h)], d_all[jt, list(leads).index(h)] = pe[j], pd_[j]

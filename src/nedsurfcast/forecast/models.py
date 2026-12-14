@@ -44,10 +44,14 @@ RIDGE_ALPHA = 10.0
 MLP_KWARGS = dict(hidden_layer_sizes=(128, 64), alpha=1e-3, learning_rate_init=1e-3, batch_size=256,
                   max_iter=40, early_stopping=True, n_iter_no_change=5, random_state=0, dropout=0.3,
                   validation_blocks=2, n_time_blocks=20, validation_gap=np.timedelta64(TEST_GAP_HOURS, "h"))
-CNN_KWARGS = {k: v for k, v in MLP_KWARGS.items() if k != "hidden_layer_sizes"} | dict(
-    channels=64, kernel_size=5, n_layers=5, dropout=0.5)       # window of 1 + 5 * 4 = 21 bins (0.21 Hz)
+CNN_KWARGS = dict(learning_rate_init=0.00010933246579754974, dropout=0.55, 
+                  alpha=1e-3, batch_size=256, max_iter=40, early_stopping=True, n_iter_no_change=5, 
+                  random_state=0, validation_blocks=2, n_time_blocks=20, validation_gap=np.timedelta64(TEST_GAP_HOURS, "h"), 
+                  channels=64, kernel_size=5, n_layers=5)# window of 1 + 5 * 4 = 21 bins (0.21 Hz)
 N_SPECTRAL = 4                                                 # per-bin blocks at the front of the gfs features
 FULL = "gfs+history-bands+location+fetch"
+
+N_ENSEMBLE_SEEDS = 5
 
 
 def ridge():
@@ -117,12 +121,8 @@ class SpectrumCNN(RegressorMixin, BaseEstimator):
 def cnn():
     return SpectrumCNN()
 
-
-N_SEEDS = 5
-
-
 def cnn_ensemble():
-    return SpectrumCNN(n_seeds=N_SEEDS)
+    return SpectrumCNN(n_seeds=N_ENSEMBLE_SEEDS)
 
 
 MODELS = {
@@ -146,9 +146,9 @@ def fit_model(model, X_train, Y_train, times_train=None, freq=None):
 
 
 def fit_predict(make, X_train, Y_train, X_test, times_train=None, freq=None) -> np.ndarray:
-    """Fit a fresh estimator and predict, clipped to the range of the training targets (no extrapolation)."""
+    """Fit a fresh estimator and predict."""
     model = fit_model(make(), X_train, Y_train, times_train, freq)
-    return np.clip(model.predict(X_test), Y_train.min(0), Y_train.max(0))
+    return model.predict(X_test)
 
 
 def predict_folds(data: dict, folds: list, models: dict = MODELS) -> dict[str, np.ndarray]:

@@ -23,6 +23,7 @@ import numpy as np
 
 from nedsurfcast.common.partition import average_spectra, load_spectra, partition_dataset
 from nedsurfcast.forecast import config as fcfg
+from nedsurfcast import config as cfg
 
 STATION = "K133"
 AVERAGE_WINDOW = fcfg.BUOY_SPECTRA_WINDOW
@@ -147,7 +148,7 @@ def summarize(spectra, parts):
 
 
 if __name__ == "__main__":
-    spectra = average_spectra(load_spectra(fcfg.RWS_SPECTRA_DIR, STATION), window=AVERAGE_WINDOW)
+    spectra = average_spectra(load_spectra(cfg.RWS_SPECTRA_DIR, STATION), window=AVERAGE_WINDOW)
     parts = partition_dataset(spectra, **PARTITION_KWARGS)
     summarize(spectra, parts)
     plot_examples(spectra, parts, pick_examples(parts))
