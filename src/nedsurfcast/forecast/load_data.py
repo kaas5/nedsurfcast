@@ -25,6 +25,9 @@ Feature blocks (only GFS-derived input: the correction must also work at grid ce
     fetch           fetch mismatch between reality and GFS's 0.25 deg coastline: log10(D_real / D_GFS) in the
                     wind direction and the < 6 s and 6-10 s band directions, the expected log10 Hs ratio of
                     fetch-limited growth and log10(g D_real / U^2)
+    time            hour of day (UTC) of the valid time and of the issue time (the cycle, 0/6/12/18) as sin/cos
+                    on the 24 h circle (21 h lies next to 0 h): daily cycles (sea breeze, GFS wind biases) and
+                    differences between the runs
 The station name is only used to look up the station's row in the location table, never as a feature.
 """
 
@@ -75,6 +78,8 @@ def load_data() -> dict:
     })
     for v in ("gfs_htsgw", "gfs_u10", "gfs_v10", "gfs_perpw", "gfs_dirpw"):
         meta[v] = take(st[v].values)
+    meta["issue_hour"] = st["issue_hour"].values[it]               # preprocess.time_variables
+    meta["valid_hour"] = st["valid_hour"].values[it, il]
     data["meta"] = meta
     _attach_point_spectra(data)
     return data
@@ -315,10 +320,22 @@ def fetch_features(data: dict) -> np.ndarray:
     return np.column_stack(out)
 
 
+def time_features(data: dict) -> np.ndarray:
+    """Hour of day (UTC) of the valid time and of the issue time on the 24 h circle: sin and cos of each,
+    4 features."""
+    m = data["meta"]
+    out = []
+    for v in ("valid_hour", "issue_hour"):
+        a = 2 * np.pi * m[v].to_numpy(float) / 24
+        out += [np.sin(a), np.cos(a)]
+    return np.column_stack(out)
+
+
 FEATURE_BLOCKS = {                      # token -> builder; appended after the gfs block in this order
     "location": location_features,
     "fetch": fetch_features,
     "history-bands": history_band_features,
+    "time": time_features,
 }
 
 

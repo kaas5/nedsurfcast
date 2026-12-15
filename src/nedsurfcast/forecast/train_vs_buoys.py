@@ -15,8 +15,10 @@ Score against the measurements: the normalised error (scoring, "nrmse")
 pooled over the test rows of all folds, lead times >= scoring.EVAL_MIN_LEAD. The rebuilt GFS spectrum (the
 model input) is scored the same way as the reference.
 
-Printed: nrmse per model with 95% bootstrap intervals over forecast runs, per lead time, and the RMSE. The same
-text is saved to fcfg.SPECTRUM_MODEL_DIR/buoys_results_<months>.txt, followed by the nrmse of every model per
+Printed: nrmse per model with 95% bootstrap intervals over forecast runs, the RMSE and the Hm0 tables below;
+these twice, over all lead times (up to 120 h) and over lead times <= SHORT_HORIZON (72 h, to compare with the
+earlier models that were trained and scored up to 72 h only, as forecast/train_vs_gfs_point.py). Then the nrmse
+and the Hm0 RMSE per lead time. The same text is saved to fcfg.SPECTRUM_MODEL_DIR/buoys_results_<months>.txt, followed by the nrmse of every model per
 fold and station (to find problems at individual stations).
 
 Hm0 against GFS at every station: only two stations have a GFS point spectrum (forecast/train_vs_gfs_point.py),
@@ -43,6 +45,7 @@ from nedsurfcast.forecast.scoring import (BOOTSTRAP, EVAL_MIN_LEAD, SCORE_LEADS,
 
 RECONSTRUCTION = "GFS reconstruction"
 HTSGW = "GFS HTSGW"
+SHORT_HORIZON = 72          # h; also scored up to this lead time (the earlier models only had 72 h)
 
 
 MONTHS = {"all": (0, 1), "even": (0,), "odd": (1,)}
@@ -120,39 +123,51 @@ def run(models: dict = MODELS, months: str = "all"):
     sets = {RECONSTRUCTION: (data["gfs_energy"], data["gfs_direction"])}
     sets |= {name: corrected_spectrum(data, np.nan_to_num(y)) for name, y in pred.items()}
 
-    nrmse = score_table(sets, data, scored, "nrmse").droplevel("group")
-    rmse = score_table(sets, data, scored, "rmse").droplevel("group")
-    boot = bootstrap(sets, data, scored, "nrmse")
+    lead = m["lead_hours"].to_numpy()
+    hm0_ok = np.isfinite(m["gfs_htsgw"].to_numpy())
+    horizons = {f"all lead times ({EVAL_MIN_LEAD}-{lead[scored].max()} h)": scored,
+                f"lead times {EVAL_MIN_LEAD}-{SHORT_HORIZON} h": scored & (lead <= SHORT_HORIZON)}
+
+    setup_pandas()
+    sections, results = [], {}
+    for horizon, r in horizons.items():
+        nrmse = score_table(sets, data, r, "nrmse").droplevel("group")
+        rmse = score_table(sets, data, r, "rmse").droplevel("group")
+        boot = bootstrap(sets, data, r, "nrmse")
+        hm0_rows = r & hm0_ok
+        hm0 = hm0_vs_htsgw(sets, data, hm0_rows, station)
+        hm0_boot = hm0_bootstrap(sets, data, hm0_rows)
+        results[horizon] = nrmse
+        tables = [
+            ("RMSE against the buoy (lower is better)", formatted(rmse, "rmse")),
+            ("Normalised error against the buoy, 95% bootstrap interval over forecast runs", boot),
+            ("Normalised error against the buoy, sqrt(sum err^2 / sum measured^2), all folds pooled "
+             "(lower is better)", formatted(nrmse, "nrmse")),
+            (f"Hm0 (m) against the buoy: GFS's own wave height (HTSGW, bilinear) and the Hm0 of the spectra, "
+             f"per station ({int(hm0_rows.sum())} spectra)", _hm0_formatted(hm0)),
+            ("Hm0 skill against HTSGW per station (positive = better than GFS)",
+             hm0["skill vs HTSGW"].unstack("spectrum")[list(sets)].map(lambda v: f"{v:+.1%}")),
+            ("Hm0 skill against HTSGW, all stations pooled, 95% bootstrap interval over forecast runs", hm0_boot),
+        ]
+        title = f"===== {horizon}: {int(r.sum())} spectra, {m.loc[r, 'time'].nunique()} runs ====="
+        sections.append(title + "\n\n" + "\n\n".join(f"{t}:\n{table.to_string()}" for t, table in tables))
+
     leads = by_lead(sets, data, scored, "nrmse")
+    hm0_leads = hm0_vs_htsgw(sets, data, scored & hm0_ok & np.isin(lead, SCORE_LEADS), lead)["rmse"]
+    hm0_leads = hm0_leads.drop(index="all", level="group").unstack("group").reindex([HTSGW, *sets])
+    hm0_leads.columns.name = "lead (h)"
+    sections.append("\n\n".join([
+        "Normalised error against the buoy per lead time (lower is better):\n"
+        + leads.map(lambda v: f"{v:.1%}").to_string(),
+        "Hm0 RMSE (m) per lead time:\n" + hm0_leads.map(lambda v: f"{v:.3f}").to_string()]))
+
     per_fold = []
     for label, _, is_test in folds:
         t = score_table(sets, data, scored & is_test, "nrmse", by=station).reset_index()
         per_fold.append(t.rename(columns={"group": "station"}).assign(fold=label))
     per_fold = pd.concat(per_fold).set_index(["fold", "station", "spectrum"])
 
-    hm0_rows = scored & np.isfinite(m["gfs_htsgw"].to_numpy())
-    hm0 = hm0_vs_htsgw(sets, data, hm0_rows, station)
-    hm0_boot = hm0_bootstrap(sets, data, hm0_rows)
-    lead = m["lead_hours"].to_numpy()
-    hm0_leads = hm0_vs_htsgw(sets, data, hm0_rows & np.isin(lead, SCORE_LEADS), lead)["rmse"]
-    hm0_leads = hm0_leads.drop(index="all", level="group").unstack("group").reindex([HTSGW, *sets])
-    hm0_leads.columns.name = "lead (h)"
-
-    setup_pandas()
-    tables = [
-        ("RMSE against the buoy (lower is better)", formatted(rmse, "rmse")),
-        ("Normalised error against the buoy per lead time (lower is better)", leads.map(lambda v: f"{v:.1%}")),
-        ("Normalised error against the buoy, 95% bootstrap interval over forecast runs", boot),
-        ("Normalised error against the buoy, sqrt(sum err^2 / sum measured^2), all folds pooled (lower is better)",
-         formatted(nrmse, "nrmse")),
-        (f"Hm0 (m) against the buoy: GFS's own wave height (HTSGW, bilinear) and the Hm0 of the spectra, "
-         f"per station ({int(hm0_rows.sum())} spectra)", _hm0_formatted(hm0)),
-        ("Hm0 skill against HTSGW per station (positive = better than GFS)",
-         hm0["skill vs HTSGW"].unstack("spectrum")[list(sets)].map(lambda v: f"{v:+.1%}")),
-        ("Hm0 RMSE (m) per lead time", hm0_leads.map(lambda v: f"{v:.3f}")),
-        ("Hm0 skill against HTSGW, all stations pooled, 95% bootstrap interval over forecast runs", hm0_boot),
-    ]
-    text = "\n\n".join(f"{title}:\n{table.to_string()}" for title, table in tables)
+    text = "\n\n\n".join(sections)
     print(f"\n{text}")
 
     out = fcfg.SPECTRUM_MODEL_DIR
@@ -160,11 +175,11 @@ def run(models: dict = MODELS, months: str = "all"):
     path = out / f"buoys_results_{months}.txt"
     header = (f"Corrected spectra against the buoys ({datetime.now():%Y-%m-%d %H:%M}), {len(folds)} folds "
               f"({months} months), models: {list(models)}\n{scoring}\n\n")
-    per_fold_text = ("Normalised error per fold and station (lower is better):\n"
+    per_fold_text = (f"Normalised error per fold and station, {next(iter(horizons))} (lower is better):\n"
                      + formatted(per_fold, "nrmse").to_string())
     path.write_text(header + text + "\n\n" + per_fold_text + "\n", encoding="utf-8")
     print(f"\nResults saved to {path} (with the normalised error per fold and station at the end)")
-    return nrmse, per_fold
+    return results, per_fold
 
 
 if __name__ == "__main__":

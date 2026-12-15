@@ -14,6 +14,8 @@ one feature set. MODELS maps a short name to (estimator factory, feature set):
                 bin frequency and the bulk context as channels; stacked convolutions widen the window
                 (SpectrumCNN); an ensemble of N_SEEDS networks with different seeds, averaged
     cnn-hlf     the same + history per period band + location + fetch mismatch (as extra bulk channels)
+    cnn-time, cnn-hlf-time   cnn and cnn-hlf + the hour of day of the valid time and of the issue time
+                (load_data.time_features, extra bulk channels): to test whether time of day helps
 
 One joint network, not one per block: separate networks were worse on energy (the direction outputs help the
 shared layers). Weighting the loss towards energy also made energy worse, so the loss is a plain mean squared
@@ -44,10 +46,10 @@ RIDGE_ALPHA = 10.0
 MLP_KWARGS = dict(hidden_layer_sizes=(128, 64), alpha=1e-3, learning_rate_init=1e-3, batch_size=256,
                   max_iter=40, early_stopping=True, n_iter_no_change=5, random_state=0, dropout=0.3,
                   validation_blocks=2, n_time_blocks=20, validation_gap=np.timedelta64(TEST_GAP_HOURS, "h"))
-CNN_KWARGS = dict(learning_rate_init=0.00010933246579754974, dropout=0.55, 
+CNN_KWARGS = dict(learning_rate_init= 0.0015836686406588158, dropout= 0.6, n_layers= 3,
                   alpha=1e-3, batch_size=256, max_iter=40, early_stopping=True, n_iter_no_change=5, 
                   random_state=0, validation_blocks=2, n_time_blocks=20, validation_gap=np.timedelta64(TEST_GAP_HOURS, "h"), 
-                  channels=64, kernel_size=5, n_layers=5)# window of 1 + 5 * 4 = 21 bins (0.21 Hz)
+                  channels=64, kernel_size=5)# window of 1 + 5 * 4 = 21 bins (0.21 Hz)
 N_SPECTRAL = 4                                                 # per-bin blocks at the front of the gfs features
 FULL = "gfs+history-bands+location+fetch"
 
@@ -132,6 +134,8 @@ MODELS = {
     "mlp-hlf": (mlp, FULL),
     "cnn": (cnn_ensemble, "gfs"),
     "cnn-hlf": (cnn_ensemble, FULL),
+    "cnn-time": (cnn_ensemble, "gfs+time"),
+    "cnn-hlf-time": (cnn_ensemble, FULL + "+time"),
 }
 
 
@@ -148,7 +152,7 @@ def fit_model(model, X_train, Y_train, times_train=None, freq=None):
 def fit_predict(make, X_train, Y_train, X_test, times_train=None, freq=None) -> np.ndarray:
     """Fit a fresh estimator and predict."""
     model = fit_model(make(), X_train, Y_train, times_train, freq)
-    return model.predict(X_test)
+    return np.clip(model.predict(X_test), Y_train.min(0), Y_train.max(0))
 
 
 def predict_folds(data: dict, folds: list, models: dict = MODELS) -> dict[str, np.ndarray]:

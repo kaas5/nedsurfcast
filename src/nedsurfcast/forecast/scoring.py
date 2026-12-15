@@ -60,17 +60,19 @@ def test_block(meta: pd.DataFrame, k: int, n_folds: int = 2) -> tuple[np.ndarray
     return in_block, near_block, edges
 
 
-def point_station_folds(data: dict) -> list[tuple[str, np.ndarray, np.ndarray]]:
-    """One fold per station with a GFS point spectrum (alternating blocks): its group and test blocks held
-    out, tested on that station in its blocks."""
+def point_station_folds(data: dict, parity: int | None = None) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """One fold per station with a GFS point spectrum: its group and test blocks held out, tested on that
+    station in its blocks. parity None: the stations alternate over the blocks (station k on blocks k::n);
+    0 / 1: every station on the even / odd blocks (odd: evaluation after tuning on the even blocks)."""
     m = data["meta"]
     station, groups = m["station"].to_numpy(), m["buoy_group"].to_numpy()
     stations = sorted(np.unique(station[data["has_point"]]))
     folds = []
     for k, st in enumerate(stations):
-        in_block, near_block, _ = test_block(m, k, len(stations))
+        start, n = (k, len(stations)) if parity is None else (parity, 2)
+        in_block, near_block, _ = test_block(m, start, n)
         g = groups[station == st][0]
-        folds.append((f"test {st} (blocks {k}::{len(stations)})", (groups != g) & ~near_block,
+        folds.append((f"test {st} (blocks {start}::{n})", (groups != g) & ~near_block,
                       (station == st) & in_block))
     return folds
 

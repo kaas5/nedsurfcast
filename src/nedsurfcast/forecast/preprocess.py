@@ -19,7 +19,9 @@ Zarr groups (one store, fcfg.PARTITION_ZARR):
     stations       (station,)        position, nearest sea cell, validation group
     station_times  (time, lead_hours, station[, partition])   bulk context at the station: HTSGW, wind
                                      (bilinear), PERPW/DIRPW (nearest), the GFS partitions at the nearest cell
-                                     (wind sea, swell 1-3: hs, tp, dir), buoy Hm0, whether a spectrum exists
+                                     (wind sea, swell 1-3: hs, tp, dir), buoy Hm0, whether a spectrum exists,
+                                     issue_hour (time,) and valid_hour (time, lead_hours): hour of day (UTC)
+                                     of the issue time (the cycle, 0/6/12/18) and of the valid time
     spectra        (time, lead_hours, station, freq)   averaged buoy spectrum (energy, direction, spread)
     gfs_rebuilt    (time, lead_hours, station, freq)   the GFS spectrum rebuilt from its partitions at each
                                      sea corner (JONSWAP per partition with fcfg.GFS_SPECTRUM_SHAPE,
@@ -39,7 +41,8 @@ station_location in one small file, so live forecasts (forecast/predict.py) run 
 `time` is the issue time; valid_time = time + lead_hours. Model inputs and targets are not stored:
 forecast/load_data.py builds them from these groups.
 
-Run from anywhere with: python -m nedsurfcast.forecast.preprocess [--station-spectra | --location | --forecast-static]
+Run from anywhere with:
+python -m nedsurfcast.forecast.preprocess [--station-spectra | --location | --forecast-static | --time-variables]
 """
 
 import json
@@ -196,6 +199,15 @@ def rebuild_at_station(parts: np.ndarray, htsgw: np.ndarray, corners: list[int],
     return interpolate_spectra(e, d, weights)
 
 
+def time_variables(times: np.ndarray, valid: np.ndarray) -> dict:
+    """Issue times (time,) and valid times (time, lead) -> the station_times variables issue_hour (the cycle) and
+    valid_hour: hour of day in UTC, int8."""
+    hour = lambda t: pd.DatetimeIndex(np.asarray(t).ravel()).hour.to_numpy().astype(np.int8).reshape(np.shape(t))
+    return {"issue_hour": ("time", hour(times), {"units": "h", "long_name": "hour of the issue time (UTC): cycle"}),
+            "valid_hour": (("time", "lead_hours"), hour(valid),
+                           {"units": "h", "long_name": "hour of the valid time (UTC)"})}
+
+
 def _distance_km(lat1, lon1, lat2, lon2):
     # Equirectangular, accurate enough over the North Sea
     dx = (np.asarray(lon2) - lon1) * 111.32 * np.cos(np.deg2rad(lat1))
@@ -311,7 +323,8 @@ def build_station_dataset() -> dict[str, xr.Dataset]:
          "gfs_part_hs": (dims_p, parts[..., 0], {"units": "m", "long_name": "GFS partition height, nearest cell"}),
          "gfs_part_tp": (dims_p, parts[..., 1], {"units": "s", "long_name": "GFS partition mean period"}),
          "gfs_part_dir": (dims_p, parts[..., 2], {"units": "degree", "long_name": "GFS partition direction, "
-                                                  "coming from"})},
+                                                  "coming from"})}
+        | time_variables(pts.time.values, valid),
         coords=coords_tl | {"station": names, "partition": PARTITIONS})
 
     out["spectra"] = xr.Dataset(
@@ -438,6 +451,15 @@ def load_gfs_station_spectra(times: np.ndarray, leads: np.ndarray) -> xr.Dataset
         attrs={"description": "GFS-Wave point spectra (station output) re-binned to the buoy frequency bins",
                "gfs_stations": json.dumps(fcfg.GFSWAVE_SPEC_STATIONS)})
     return out
+
+
+def append_time_variables():
+    """Add (or replace) issue_hour and valid_hour (time_variables) in the group station_times of the existing
+    fcfg.PARTITION_ZARR, without rebuilding the dataset."""
+    st = load("station_times")
+    ds = xr.Dataset(time_variables(st["time"].values, st["valid_time"].values))     # no coords: they exist
+    ds.to_zarr(str(fcfg.PARTITION_ZARR), group="station_times", mode="a")
+    print(f"  added to group station_times: {list(ds.data_vars)}")
 
 
 def append_gfs_station_spectra():
@@ -620,8 +642,12 @@ if __name__ == "__main__":
                     help="only (re)build the station_location group in the existing dataset")
     ap.add_argument("--forecast-static", action="store_true",
                     help="only (re)write the static file of the live forecasts (fcfg.FORECAST_STATIC_FILE)")
+    ap.add_argument("--time-variables", action="store_true",
+                    help="only add issue_hour and valid_hour to the station_times group of the existing dataset")
     args = ap.parse_args()
-    everything = not (args.station_spectra or args.location or args.forecast_static)
+    everything = not (args.station_spectra or args.location or args.forecast_static or args.time_variables)
+    if args.time_variables:
+        append_time_variables()
     if everything:
         save(build_station_dataset())
     if everything or args.station_spectra:

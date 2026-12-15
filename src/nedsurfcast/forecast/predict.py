@@ -191,6 +191,8 @@ def build_inputs(issue: dt.datetime, run_dir: Path = None, stations: dict = None
     t_issue = np.datetime64(issue, "ns")
     meta = pd.DataFrame({"time": np.full(len(il), t_issue), "station": np.array(names)[ist],
                          "lead_hours": leads[il]} | {v: a[il, ist] for v, a in bulk.items()})
+    meta["issue_hour"] = np.int8(issue.hour)                               # as preprocess.time_variables
+    meta["valid_hour"] = ((issue.hour + leads[il]) % 24).astype(np.int8)
     data = {"gfs_energy": gfs_e[il, ist], "gfs_direction": gfs_d[il, ist],
             "freq": f, "index": (it, il, ist), "meta": meta, "station_location": stations["location"]}
     data["history_pairs"] = history_pairs_from(e_all, d_all, np.array([np.datetime64(r, "ns") for r in runs]),
