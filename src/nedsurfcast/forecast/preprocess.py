@@ -58,6 +58,7 @@ from nedsurfcast.common.buoys import match_to_sea_cell
 from nedsurfcast.common.grouping import group_points
 from nedsurfcast.common.partition import average_spectra, jonswap, load_spectra, shape_parameters
 from nedsurfcast.download.bathymetry import download_bathymetry
+from nedsurfcast.download.rws_spectra import RWS_SPECTRA_DF, RWS_SPECTRA_NBINS
 from nedsurfcast.forecast import config as fcfg
 
 GRID_STEP = 0.25            # deg, GFS global.0p25
@@ -221,7 +222,7 @@ def _distance_km(lat1, lon1, lat2, lon2):
 
 def spectrum_freqs() -> tuple[np.ndarray, np.ndarray]:
     """Buoy frequency bin centres and the mask of the bins inside the partitioning range."""
-    f = np.arange(fcfg.RWS_SPECTRA_NBINS) * fcfg.RWS_SPECTRA_DF + fcfg.RWS_SPECTRA_DF / 2
+    f = np.arange(RWS_SPECTRA_NBINS) * RWS_SPECTRA_DF + RWS_SPECTRA_DF / 2
     lo, hi = fcfg.BUOY_PARTITION_KWARGS["f_range"]
     return f, (f >= lo) & (f <= hi)
 
@@ -399,7 +400,7 @@ def gfs_spectrum_to_buoy_bins(energy: np.ndarray, freq: np.ndarray, direction_to
     """
     f_buoy, f_sel = spectrum_freqs()
     centres = f_buoy[f_sel]
-    edges_to = np.r_[centres - fcfg.RWS_SPECTRA_DF / 2, centres[-1] + fcfg.RWS_SPECTRA_DF / 2]
+    edges_to = np.r_[centres - RWS_SPECTRA_DF / 2, centres[-1] + RWS_SPECTRA_DF / 2]
     ratio = freq[1] / freq[0]                                       # log-spaced: geometric bin edges
     edges_from = np.r_[freq[0] / np.sqrt(ratio), np.sqrt(freq[1:] * freq[:-1]), freq[-1] * np.sqrt(ratio)]
 

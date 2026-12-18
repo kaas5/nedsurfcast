@@ -3,7 +3,7 @@ Final PyTorch models on all data, saved for later use
 =======================================================
 
 Trains the PyTorch models of models.MODELS (all mlp* and cnn* models by default, not ridge; choose with
---models) once on all spectra: every station (including fcfg.TRAIN_ONLY_STATIONS) and the whole period, with
+--models) once on all spectra: every station (including cfg.TRAIN_ONLY_STATIONS) and the whole period, with
 the settings of models.CNN_KWARGS / MLP_KWARGS (the CNN with the uncertainty-weighted loss and
 N_ENSEMBLE_SEEDS networks).
 

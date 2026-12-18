@@ -2,7 +2,8 @@
 Live forecasts of the corrected spectrum at the buoy stations
 ===============================================================
 
-From one GFS-Wave run (00z, as in training) the inputs are built exactly as forecast/preprocess.py and
+From one GFS-Wave run (by default the newest 00z run; the model is trained on all cycles of
+fcfg.GFSWAVE_CYCLES, so --issue may give any of them) the inputs are built exactly as forecast/preprocess.py and
 forecast/load_data.py build them for training, the saved model (fcfg.FORECAST_MODEL, forecast/checkpoints.py)
 predicts the correction, and the result is written as JSON.
 
@@ -14,6 +15,10 @@ Per station (preprocess sections 2 and 3): the spectrum is rebuilt from the part
 interpolated bilinearly (preprocess.rebuild_at_station, float32 like the zarr; the model input and the history),
 HTSGW and wind are bilinear over the same sea corners, peak period and direction nearest. load_data.history_pairs_from gives the same
 history pairs as in training. Location and fetch features come from station_location (static per station).
+Time features: issue_hour and valid_hour (hour of day UTC of the issue and valid time, int8), as
+preprocess.time_variables writes them to the zarr; load_data.time_features turns them into sin/cos.
+build_inputs on the archive (fcfg.GFSWAVE_DIR) gives the same feature matrix as load_data for the same run,
+also with the history runs cut to fcfg.LIVE_HISTORY_LEAD_HOURS as download_live fetches them.
 
 Stations, their GFS cells and station_location come from fcfg.FORECAST_STATIC_FILE (small, in git; written by
 preprocess.export_forecast_static), so no zarr is needed; without that file they are read from the zarr. The
@@ -21,7 +26,7 @@ model is fcfg.FORECAST_MODEL at the pinned fcfg.FORECAST_MODEL_TIMESTAMP (local 
 
 Output (fcfg.FORECAST_OUTPUT_DIR/forecast_YYYYMMDD_HHz.json and forecast_latest.json):
     issue_time, model, model_timestamp, created, freq (Hz), units, period_bands (Hz), stations: list of
-        id, name, lat, lon, evaluated (False for fcfg.TRAIN_ONLY_STATIONS: trained on, never tested)
+        id, name, lat, lon, evaluated (False for cfg.TRAIN_ONLY_STATIONS: trained on, never tested)
         forecast: per lead time  lead_hours, valid_time, wind (GFS 10 m wind at the station: speed m/s, dir
             degree coming from; u and v bilinear over the sea corners, as the model input), and for "corrected" (model) and "gfs" (the rebuilt
             GFS spectrum, uncorrected):
@@ -254,7 +259,7 @@ def forecast(issue: dt.datetime, model_name: str = None, run_dir: Path = None) -
         rows = rows[np.argsort(m["lead_hours"].to_numpy()[rows])]
         out["stations"].append({
             "id": name, "name": stations["label"][k], "lat": stations["lat"][k], "lon": stations["lon"][k],
-            "evaluated": name not in fcfg.TRAIN_ONLY_STATIONS,
+            "evaluated": name not in cfg.TRAIN_ONLY_STATIONS,
             "forecast": [{"lead_hours": int(m["lead_hours"].iat[r]),
                           "valid_time": f"{issue + dt.timedelta(hours=int(m['lead_hours'].iat[r])):%Y-%m-%dT%H:%MZ}",
                           "wind": wind[r],

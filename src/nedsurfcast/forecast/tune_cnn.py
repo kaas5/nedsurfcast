@@ -14,7 +14,7 @@ are never used here, not even for training. To keep a trial affordable the stati
 N_GROUP_SETS sets (round robin over the sorted group ids) instead of one by one; every set is scored in each
 search block: N_GROUP_SETS x 2 trainings per trial. Each trains without its held-out set and validation group
 and outside all holdout blocks (+- scoring.TEST_GAP_HOURS), stops early on the validation group in the other
-search block and predicts the held-out set in its search block. fcfg.TRAIN_ONLY_STATIONS train in every fold
+search block and predicts the held-out set in its search block. cfg.TRAIN_ONLY_STATIONS train in every fold
 and are never scored.
 
 Objective (minimised): the summed normalised RMSE of sqrt(E) and direction (OBJECTIVE),

@@ -17,7 +17,7 @@ A case is one run at one station (all its lead times). Score over lead times >= 
     skill = 1 - RMSE(corrected sqrt(E)) / RMSE(GFS sqrt(E))     against the buoy, over all bins and lead times
 
 Only cases with at least MIN_LEADS scored lead times and a mean measured Hm0 of at least MIN_HM0 (calm seas
-give tiny errors and arbitrary ratios), not at fcfg.TRAIN_ONLY_STATIONS (never tested). Best: the
+give tiny errors and arbitrary ratios), not at cfg.TRAIN_ONLY_STATIONS (never tested). Best: the
 N_CASES highest skills, worst: the N_CASES lowest, at most one case per run (no five stations of one storm).
 
 Output in fcfg.EXAMPLES_DIR:
@@ -35,6 +35,7 @@ import json
 import numpy as np
 import pandas as pd
 
+from nedsurfcast import config as cfg
 from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.load_data import PERIOD_BANDS, corrected_spectrum, load_data
 from nedsurfcast.forecast.models import MODELS, predict_folds
@@ -72,7 +73,7 @@ def case_scores(data: dict, corrected: tuple, pred_ok: np.ndarray) -> pd.DataFra
 
 def pick(scores: pd.DataFrame, best: bool) -> pd.DataFrame:
     ok = (scores["n_leads"] >= MIN_LEADS) & (scores["mean_measured_hm0"] >= MIN_HM0) & \
-         ~scores["station"].isin(fcfg.TRAIN_ONLY_STATIONS)
+         ~scores["station"].isin(cfg.TRAIN_ONLY_STATIONS)
     s = scores[ok].sort_values("skill_sqrt_e", ascending=not best)
     return s.drop_duplicates("time").head(N_CASES)              # at most one case per run
 
@@ -103,7 +104,7 @@ def case_json(data, corrected, spread, fold_of_row, case: pd.Series, category: s
         "stations": [{
             "id": name, "name": str(st["station_name"].sel(station=name).values),
             "lat": float(st["lat"].sel(station=name)), "lon": float(st["lon"].sel(station=name)),
-            "evaluated": name not in fcfg.TRAIN_ONLY_STATIONS,
+            "evaluated": name not in cfg.TRAIN_ONLY_STATIONS,
             "forecast": [{"lead_hours": int(m["lead_hours"].iat[r]),
                           "valid_time": f"{issue + dt.timedelta(hours=int(m['lead_hours'].iat[r])):%Y-%m-%dT%H:%MZ}",
                           "wind": wind[r],
@@ -150,7 +151,7 @@ def run(model_name: str = None, n_cases: int = None):
                   f"Hm0 RMSE {case['rmse_hm0_corrected']:.2f} m (GFS {case['rmse_hm0_gfs']:.2f} m), "
                   f"mean Hm0 {case['mean_measured_hm0']:.2f} m, {int(case['n_leads'])} lead times")
     eligible = scores[(scores["n_leads"] >= MIN_LEADS) & (scores["mean_measured_hm0"] >= MIN_HM0)
-                      & ~scores["station"].isin(fcfg.TRAIN_ONLY_STATIONS)]
+                      & ~scores["station"].isin(cfg.TRAIN_ONLY_STATIONS)]
     (out / "index.json").write_text(json.dumps({
         "model": model_name, "n_eligible_cases": int(len(eligible)),
         "selection": f">= {MIN_LEADS} scored lead times, mean measured Hm0 >= {MIN_HM0} m, one case per run",

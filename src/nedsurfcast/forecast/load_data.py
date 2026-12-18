@@ -52,7 +52,7 @@ FULLY_DEVELOPED = 2.3e4         # dimensionless fetch g X / U^2 beyond which win
 
 def load_data() -> dict:
     """Every (run, lead, station) with a buoy spectrum and a rebuilt GFS spectrum -> arrays (n, n_freq) and a
-    meta table (n rows). Only the stations in fcfg.RWS_SPECTRA_STATIONS (the zarr may hold stations that were
+    meta table (n rows). Only the stations in cfg.RWS_SPECTRA_STATIONS (the zarr may hold stations that were
     dropped later). The spectra are float32 (as in the zarr) to keep the memory of the full dataset small."""
     spec = load("spectra").load()
     reb = load("gfs_rebuilt").load()

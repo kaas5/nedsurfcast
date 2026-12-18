@@ -53,39 +53,6 @@ GFSWAVE_VAR_NAMES = {
     "shww": "WVHGT", "mpww": "WVPER", "wvdir": "WVDIR",
 }
 
-""" Measured RWS wave spectra from the RWsOS viewer API (https://rwsos.rws.nl/viewer/) """
-# The API only keeps about one year of spectra: older events exist but carry null values
-# (checked 2026-11: values start 2025-10-31 for every station). Download regularly to build an archive.
-RWS_SPECTRA_URL = "https://rwsos.rws.nl/wb-api/dd/2.0"
-RWS_SPECTRA_SOURCE = "S_1"                    # "meting" (measurement)
-RWS_SPECTRA_SERIES = {                        # API observationTypeId -> variable name, 51 frequency bins each
-    "GD.28-78": "energy_density",             # cm2 s (converted to m2/Hz on download)
-    "GR.1-51": "direction",                   # mean direction per frequency (deg, coming from)
-    "GR.52-102": "spread",                    # directional spread per frequency (deg)
-}
-RWS_SPECTRA_NBINS = 51                        # bin i covers [10 i, 10 i + 10) mHz
-RWS_SPECTRA_DF = 0.01                         # Hz
-RWS_SPECTRA_STATIONS = [                      # open sea and open coast; estuaries/sheltered buoys left out
-    "K133",                                   # K13 Alpha (53.22N 3.22E), also a GFS-Wave station
-    # EPL/EPL3, A12/A122 and MUNS/MUN1 publish identical spectra where both exist (copies, not separate
-    # sensors): use one code per pair. SCHB/SCB2 are two different buoys at the same position.
-    "EPL3",                                   # Euro platform (51.99N 3.28E), also a GFS-Wave station
-    "A122",                                   # A12 platform (55.42N 3.82E); hardly any data after 2026-02
-    "E131",                                   # Maasgeul E13 buoy
-    "MUN1",                                   # Noordzee munitiestortplaats
-    "SCHB", "SCB2",                           # Schouwenbank directional waveriders
-    "HKZWN", "HKZWZ",                         # Hollandse Kust Zuid wind farm
-    "HKNWN", "HKNWZ",                         # Hollandse Kust Noord wind farm
-    "HKWWN", "HKWWZ",                         # Hollandse Kust West wind farm
-    "IJG1",                                   # IJgeul IJ11 buoy
-    "MMND",                                   # Maasmond (training only, see TRAIN_ONLY_STATIONS)
-    "SGAT",                                   # Schulpengat
-]
-# Stations used for training but never as test station (no test fold, not scored): MMND is sheltered by the
-# harbour dams (land within 5 km in ~half of the directions), far outside the open coast the scores are meant
-# for. In training it covers the sheltered end of the location features (without it SGAT extrapolates).
-TRAIN_ONLY_STATIONS = ["MMND"]
-RWS_SPECTRA_DIR = cfg.RAW_DIR / "rws_spectra"
 
 # Buoy spectrum partitioning (common/partition.py), tuned with forecast/check_partitions.py
 BUOY_SPECTRA_WINDOW = "60min"                 # spectra averaged over [t - window, t + window] before partitioning
@@ -117,8 +84,8 @@ CHECKPOINT_DIR = cfg.ROOT / "checkpoints"
 LIVE_HISTORY_LEAD_HOURS = [0, 3]
 LIVE_HISTORY_HOURS = 24                       # = the longest lag of load_data.HISTORY_LAGS
 GFSWAVE_LIVE_DIR = cfg.RAW_DIR / "gfswave_live"
-FORECAST_MODEL = "cnn-hlf"                    # name in forecast/models.MODELS, loaded from CHECKPOINT_DIR
-FORECAST_MODEL_TIMESTAMP = "20261125-144439"  # pinned, local checkpoints (the operational model
+FORECAST_MODEL = "cnn-hlf-time"               # name in forecast/models.MODELS, loaded from CHECKPOINT_DIR
+FORECAST_MODEL_TIMESTAMP = "20261218-151216"  # pinned, local checkpoints (the operational model
                                               # lives in another repo); change both after training
 # stations, their GFS cells and station_location for live forecasts without the zarr (in git;
 # python -m nedsurfcast.forecast.preprocess --forecast-static)

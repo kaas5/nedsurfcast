@@ -20,7 +20,7 @@ stations.
     search_folds    per set of station groups and search block: score the set in that block, validate on one
                     group of the next sets in the other search block; train outside ALL holdout blocks +-
                     TEST_GAP_HOURS (the search never sees a test block)
-fcfg.TRAIN_ONLY_STATIONS train in every fold but are never tested, validated or scored.
+cfg.TRAIN_ONLY_STATIONS train in every fold but are never tested, validated or scored.
 
 Metrics, per spectrum compared with the measured (averaged buoy) spectrum, columns METRICS:
     sqrt(E)       amplitude per bin, sqrt(E) - sqrt(E_buoy): the energy part of the training target
@@ -39,6 +39,7 @@ Bootstrap intervals resample whole forecast runs (consecutive lead times of one 
 import numpy as np
 import pandas as pd
 
+from nedsurfcast import config as cfg
 from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.load_data import PERIOD_BANDS, weighted_vector
 
@@ -90,7 +91,7 @@ def block_roles(meta: pd.DataFrame) -> str:
 
 def _station_groups(meta: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     station, groups = meta["station"].to_numpy(), meta["buoy_group"].to_numpy()
-    testable = ~np.isin(station, fcfg.TRAIN_ONLY_STATIONS)
+    testable = ~np.isin(station, cfg.TRAIN_ONLY_STATIONS)
     return station, groups, testable
 
 
