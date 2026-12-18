@@ -8,9 +8,9 @@ fair question is whether the corrected spectrum beats GFS's own forecast:
 
     skill = 1 - RMSE(model vs buoy) / RMSE(GFS point spectrum vs buoy)      (> 0: better than GFS)
 
-Folds (scoring.point_station_folds): station k is tested on the alternating ~monthly blocks k, k + n, ...,
-trained without its station group and without its test blocks (+- scoring.TEST_GAP_HOURS). --months odd / even:
-every station is tested on the odd / even blocks instead (odd: evaluation after tuning on the even blocks). Scored over lead
+Folds (scoring.holdout_folds, only for the station groups of these stations): per group and test block one
+fold, trained without the group and the validation group outside the test and validation block (+-
+scoring.TEST_GAP_HOURS); every test block is tested (the search blocks, scoring.SEARCH_BLOCKS, are not). Scored over lead
 times >= scoring.EVAL_MIN_LEAD on the spectra where the point spectrum exists (the runs and lead times of
 download/gfs.py --spectra, after preprocess.py --station-spectra). The rebuilt GFS spectrum (the
 model input) is shown as well.
@@ -18,9 +18,9 @@ model input) is shown as well.
 Printed: skill per model (both stations pooled, and per station), with 95% bootstrap intervals over forecast
 runs; plus the RMSE against the buoy. These tables twice: over all lead times (up to 120 h) and over lead times
 <= SHORT_HORIZON (72 h, to compare with the earlier models that were trained and scored up to 72 h only).
-Then the skill per lead time. The same text is saved to fcfg.SPECTRUM_MODEL_DIR/gfs_point_results_<months>.txt.
+Then the skill per lead time. The same text is saved to fcfg.SPECTRUM_MODEL_DIR/gfs_point_results.txt.
 
-Run from anywhere with: python -m nedsurfcast.forecast.train_vs_gfs_point [--models NAME ...] [--months even|odd]
+Run from anywhere with: python -m nedsurfcast.forecast.train_vs_gfs_point [--models NAME ...]
 """
 
 from datetime import datetime
@@ -30,22 +30,22 @@ import numpy as np
 from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.load_data import corrected_spectrum, load_data
 from nedsurfcast.forecast.models import MODELS, predict_folds
-from nedsurfcast.forecast.scoring import (EVAL_MIN_LEAD, bootstrap, by_lead, formatted, point_station_folds,
+from nedsurfcast.forecast.scoring import (EVAL_MIN_LEAD, block_roles, bootstrap, by_lead, formatted, holdout_folds,
                                           score_table, setup_pandas)
 
 BASELINE = "GFS point spectrum"
 RECONSTRUCTION = "GFS reconstruction"
 SHORT_HORIZON = 72          # h; also scored up to this lead time (the earlier models only had 72 h)
-MONTHS = {"all": None, "even": 0, "odd": 1}     # test blocks: alternating per station, or all even / odd
 
 
-def run(models: dict = MODELS, months: str = "all"):
+def run(models: dict = MODELS):
     data = load_data()
     m = data["meta"]
     station = m["station"].to_numpy()
     print(f"{int(data['has_point'].sum())} spectra with a GFS point spectrum at "
-          f"{sorted(np.unique(station[data['has_point']]))}; {months} months; models: {list(models)}")
-    pred = predict_folds(data, point_station_folds(data, MONTHS[months]), models)
+          f"{sorted(np.unique(station[data['has_point']]))}; models: {list(models)}\n{block_roles(m)}")
+    point_groups = np.unique(m["buoy_group"].to_numpy()[data["has_point"]])
+    pred = predict_folds(data, holdout_folds(data, point_groups), models)
 
     rows = data["has_point"] & (m["lead_hours"].to_numpy() >= EVAL_MIN_LEAD)
     for p in pred.values():
@@ -88,9 +88,9 @@ def run(models: dict = MODELS, months: str = "all"):
 
     out = fcfg.SPECTRUM_MODEL_DIR
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"gfs_point_results_{months}.txt"
-    header = (f"Corrected spectra vs the {BASELINE} ({datetime.now():%Y-%m-%d %H:%M}), {months} months, "
-              f"models: {list(models)}\n"
+    path = out / "gfs_point_results.txt"
+    header = (f"Corrected spectra vs the {BASELINE} ({datetime.now():%Y-%m-%d %H:%M}), "
+              f"models: {list(models)}\n{block_roles(m)}\n"
               f"{scored}\n\n")
     path.write_text(header + text + "\n", encoding="utf-8")
     print(f"\nTables saved to {path}")
@@ -102,7 +102,5 @@ if __name__ == "__main__":
 
     ap = argparse.ArgumentParser(description="Skill of the corrected spectra vs GFS's point spectra")
     ap.add_argument("--models", nargs="+", choices=list(MODELS), help="subset of the models (default all)")
-    ap.add_argument("--months", choices=list(MONTHS), default="all",
-                    help="test blocks: alternating per station (all), or only the even / odd ones for every station")
     args = ap.parse_args()
-    run({k: v for k, v in MODELS.items() if args.models is None or k in args.models}, args.months)
+    run({k: v for k, v in MODELS.items() if args.models is None or k in args.models})

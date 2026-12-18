@@ -8,8 +8,9 @@ the measured buoy spectrum.
 
 Out of sample: the saved final model was trained on all of these forecasts, so its corrections here would be
 too good. Instead every forecast is corrected by the cross-validation model that never saw it
-(scoring.station_group_folds: trained without the station's group and without its test months), as in
-train_vs_buoys.py.
+(scoring.holdout_folds: trained without the station's group and outside its test block), as in
+train_vs_buoys.py. So only runs in the test blocks are candidates (the search blocks and the training time
+between the blocks are never tested).
 
 A case is one run at one station (all its lead times). Score over lead times >= scoring.EVAL_MIN_LEAD:
 
@@ -39,7 +40,7 @@ from nedsurfcast.forecast.load_data import PERIOD_BANDS, corrected_spectrum, loa
 from nedsurfcast.forecast.models import MODELS, predict_folds
 from nedsurfcast.forecast.predict import _round, spectrum_summary, wind_summary
 from nedsurfcast.forecast.preprocess import load
-from nedsurfcast.forecast.scoring import EVAL_MIN_LEAD, band_hm0, station_group_folds
+from nedsurfcast.forecast.scoring import EVAL_MIN_LEAD, band_hm0, holdout_folds
 
 N_CASES = 5
 MIN_LEADS = 20          # of the 24 lead times >= EVAL_MIN_LEAD
@@ -117,13 +118,13 @@ def run(model_name: str = None, n_cases: int = None):
     N_CASES = n_cases or N_CASES
     model_name = model_name or fcfg.FORECAST_MODEL
     data = load_data()
-    folds = station_group_folds(data)
+    folds = holdout_folds(data)
     print(f"{len(data['meta'])} forecasts (run, lead, station); out-of-sample {model_name} over {len(folds)} folds")
     pred = predict_folds(data, folds, {model_name: MODELS[model_name]})[model_name]
     ok = np.isfinite(pred).all(1)
     corrected = corrected_spectrum(data, np.nan_to_num(pred))
     fold_of_row = np.empty(len(ok), object)
-    for label, _, is_test in folds:
+    for label, *_, is_test in folds:
         fold_of_row[is_test] = label
     spec = load("spectra")
     it, il, ist = data["index"]

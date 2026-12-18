@@ -2,14 +2,25 @@
 Folds and scores of the spectrum correction model
 ===================================================
 
-Folds (combined unseen station and unseen months): the issue times are split in TEST_BLOCKS equal ~monthly
-blocks. A fold tests a held-out station group inside its test blocks and trains on the other groups outside
-those blocks and TEST_GAP_HOURS around them (forecasts up to the longest lead time of neighbouring runs share valid times, plus
-a day against autocorrelation). Alternating blocks keep every season in training.
-    point_station_folds   the stations with a GFS point spectrum: station k tests blocks k, k + n, ...
-    station_group_folds   every station group twice: on the even and on the odd blocks (or only one of them:
-                          forecast/tune_cnn.py tunes on the even blocks, the odd ones are left for evaluation)
-fcfg.TRAIN_ONLY_STATIONS train in every fold (outside its held-out blocks) but are never tested or scored.
+Folds (unseen stations in unseen time blocks). The issue times are split in cycles of CYCLE_DAYS (~2 months)
+from the first issue time; the last HOLDOUT_DAYS of every full cycle are a holdout block (~15% of the time),
+the rest is training time. Training leaves out the blocks a fold uses plus TEST_GAP_HOURS on both sides of them
+(forecasts up to the longest lead time of neighbouring runs share valid times, plus a day against
+autocorrelation). The holdout blocks have two roles:
+    search blocks  SEARCH_BLOCKS (one winter, one summer block): only for the hyperparameter search
+                   (search_folds, forecast/tune_cnn.py), never tested
+    test blocks    the other blocks, in rotation (holdout_folds): every test block is tested once, with the
+                   next test block (cyclic) as validation block for early stopping
+Stations: a fold tests a held-out station group and validates on another held-out group; both groups are left
+out of training entirely (also outside the blocks), so the test and the early stopping both judge unseen
+stations.
+    holdout_folds   per station group and test block: test the group in that block, validate on the next group
+                    (cyclic, that has spectra there) in the next test block; train on everything else (incl. the search blocks and the
+                    other test blocks) outside the two blocks +- TEST_GAP_HOURS: ~90% of the time
+    search_folds    per set of station groups and search block: score the set in that block, validate on one
+                    group of the next sets in the other search block; train outside ALL holdout blocks +-
+                    TEST_GAP_HOURS (the search never sees a test block)
+fcfg.TRAIN_ONLY_STATIONS train in every fold but are never tested, validated or scored.
 
 Metrics, per spectrum compared with the measured (averaged buoy) spectrum, columns METRICS:
     sqrt(E)       amplitude per bin, sqrt(E) - sqrt(E_buoy): the energy part of the training target
@@ -33,7 +44,10 @@ from nedsurfcast.forecast.load_data import PERIOD_BANDS, weighted_vector
 
 EVAL_MIN_LEAD = 3               # h; lead 0 is the GFS analysis, not a forecast
 SCORE_LEADS = [3, 6, 12, 24, 48, 72, 96, 120]
-TEST_BLOCKS = 12
+CYCLE_DAYS = 61                 # ~2 months: training time + one holdout block
+HOLDOUT_DAYS = 9                # holdout block at the end of every full cycle (~15%)
+SEARCH_BLOCKS = (0, 3)          # holdout blocks reserved for the hyperparameter search (winter, summer)
+MIN_VALIDATION = 500            # spectra a validation group needs in its block (otherwise the next group)
 TEST_GAP_HOURS = max(fcfg.GFSWAVE_LEAD_HOURS) + 24
 BOOTSTRAP = 1000
 SEED = 0
@@ -45,55 +59,107 @@ KINDS = ("rmse", "nrmse", "skill")
 # 1. FOLDS
 # ---------------------------------------------------------------------------
 
-def test_block(meta: pd.DataFrame, k: int, n_folds: int = 2) -> tuple[np.ndarray, np.ndarray, list]:
-    """Test blocks of fold k: every n_folds-th of the TEST_BLOCKS blocks of issue times, starting at k.
-    Returns the rows in its blocks, the rows training must leave out (the blocks plus TEST_GAP_HOURS on both
-    sides of each) and the blocks' (start, end)."""
+Fold = tuple[str, np.ndarray, np.ndarray, np.ndarray]        # (label, is_train, is_val, is_test) row masks
+
+
+def holdout_blocks(meta: pd.DataFrame) -> list[np.ndarray]:
+    """Row masks of the holdout blocks: the last HOLDOUT_DAYS of every full CYCLE_DAYS cycle of issue times."""
     times = meta["time"].to_numpy()
+    days = (times - times.min()) / np.timedelta64(1, "D")
+    n_full = int((days.max() + 0.25) // CYCLE_DAYS)                  # + one 6-hourly step: the last run's period
+    cycle, pos = days // CYCLE_DAYS, days % CYCLE_DAYS
+    return [(cycle == c) & (pos >= CYCLE_DAYS - HOLDOUT_DAYS) for c in range(n_full)]
+
+
+def _near(times: np.ndarray, block: np.ndarray) -> np.ndarray:
+    """Rows within TEST_GAP_HOURS of a (contiguous) block: left out of training."""
     gap = np.timedelta64(TEST_GAP_HOURS, "h")
-    in_block, near_block = np.zeros(len(times), bool), np.zeros(len(times), bool)
-    edges = []
-    for block in np.array_split(np.unique(times), TEST_BLOCKS)[k::n_folds]:
-        in_block |= (times >= block[0]) & (times <= block[-1])
-        near_block |= (times >= block[0] - gap) & (times <= block[-1] + gap)
-        edges.append((pd.Timestamp(block[0]), pd.Timestamp(block[-1])))
-    return in_block, near_block, edges
+    return (times >= times[block].min() - gap) & (times <= times[block].max() + gap)
 
 
-def point_station_folds(data: dict, parity: int | None = None) -> list[tuple[str, np.ndarray, np.ndarray]]:
-    """One fold per station with a GFS point spectrum: its group and test blocks held out, tested on that
-    station in its blocks. parity None: the stations alternate over the blocks (station k on blocks k::n);
-    0 / 1: every station on the even / odd blocks (odd: evaluation after tuning on the even blocks)."""
+def block_roles(meta: pd.DataFrame) -> str:
+    """Text table of the holdout blocks: index, role, first and last issue time."""
+    times = pd.DatetimeIndex(meta["time"].to_numpy())
+    lines = []
+    for k, b in enumerate(holdout_blocks(meta)):
+        role = "search" if k in SEARCH_BLOCKS else "test/validation"
+        lines.append(f"  block {k}: {times[b].min():%Y-%m-%d %H} - {times[b].max():%Y-%m-%d %H}  {role}")
+    return (f"Holdout blocks (last {HOLDOUT_DAYS} days of every {CYCLE_DAYS}-day cycle, +- {TEST_GAP_HOURS} h "
+            f"left out of training around the blocks a fold uses):\n" + "\n".join(lines))
+
+
+def _station_groups(meta: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    station, groups = meta["station"].to_numpy(), meta["buoy_group"].to_numpy()
+    testable = ~np.isin(station, fcfg.TRAIN_ONLY_STATIONS)
+    return station, groups, testable
+
+
+def _names(station, groups, testable, ids) -> str:
+    return "/".join(sorted(np.unique(station[np.isin(groups, ids) & testable])))
+
+
+def _validation_group(groups, testable, block, candidates):
+    """The first of the candidate group ids with at least MIN_VALIDATION spectra in the block (stations are
+    not measured everywhere all year)."""
+    for h in candidates:
+        if ((groups == h) & testable & block).sum() >= MIN_VALIDATION:
+            return h
+    raise ValueError("no station group with enough spectra in the validation block")
+
+
+def holdout_folds(data: dict, test_groups=None) -> list[Fold]:
+    """Per station group (test_groups: only these group ids) and test block in which it has spectra: test the
+    group in the block, validate on the next group (cyclic, with at least MIN_VALIDATION spectra there) in the
+    next test block (cyclic); train without both groups and outside both blocks +- TEST_GAP_HOURS. Every
+    test-block row of a group is tested exactly once."""
     m = data["meta"]
-    station, groups = m["station"].to_numpy(), m["buoy_group"].to_numpy()
-    stations = sorted(np.unique(station[data["has_point"]]))
+    times = m["time"].to_numpy()
+    station, groups, testable = _station_groups(m)
+    blocks = holdout_blocks(m)
+    test_ids = [k for k in range(len(blocks)) if k not in SEARCH_BLOCKS]
+    group_ids = np.unique(groups[testable])
     folds = []
-    for k, st in enumerate(stations):
-        start, n = (k, len(stations)) if parity is None else (parity, 2)
-        in_block, near_block, _ = test_block(m, start, n)
-        g = groups[station == st][0]
-        folds.append((f"test {st} (blocks {start}::{n})", (groups != g) & ~near_block,
-                      (station == st) & in_block))
+    for gi, g in enumerate(group_ids):
+        if test_groups is not None and g not in test_groups:
+            continue
+        others = np.roll(group_ids, -gi)[1:]                         # the next groups, cyclic
+        for i, k in enumerate(test_ids):
+            is_test = (groups == g) & testable & blocks[k]
+            if not is_test.any():
+                continue
+            v = test_ids[(i + 1) % len(test_ids)]
+            h = _validation_group(groups, testable, blocks[v], others)
+            is_train = ~np.isin(groups, [g, h]) & ~_near(times, blocks[k]) & ~_near(times, blocks[v])
+            label = (f"{_names(station, groups, testable, [g])} block {k} "
+                     f"(val {_names(station, groups, testable, [h])} block {v})")
+            folds.append((label, is_train, (groups == h) & testable & blocks[v], is_test))
     return folds
 
 
-def station_group_folds(data: dict, parities=(0, 1)) -> list[tuple[str, np.ndarray, np.ndarray]]:
-    """Two folds per station group (even and odd blocks), each holding out the group and its test blocks.
-    parities: which of them, (0,) only the even blocks, (1,) only the odd ones.
-    fcfg.TRAIN_ONLY_STATIONS are never tested (no fold of their own, left out of the test rows) but train in
-    every fold that does not hold out their group."""
+def search_folds(data: dict, n_sets: int) -> list[Fold]:
+    """For the hyperparameter search: the testable station groups in n_sets sets (round robin over the sorted
+    ids); per search block and set (with spectra in the block): score the set in the block, validate on the
+    first group of the next sets with enough spectra there (_validation_group) in the other search block; train
+    without both, outside ALL holdout blocks +- TEST_GAP_HOURS."""
     m = data["meta"]
-    station, groups = m["station"].to_numpy(), m["buoy_group"].to_numpy()
-    testable = ~np.isin(station, fcfg.TRAIN_ONLY_STATIONS)
-    blocks = [test_block(m, k, 2)[:2] for k in range(2)]
+    times = m["time"].to_numpy()
+    station, groups, testable = _station_groups(m)
+    blocks = holdout_blocks(m)
+    outside = ~np.any([_near(times, b) for b in blocks], 0)
+    group_ids = np.unique(groups[testable])
+    sets = [group_ids[i::n_sets] for i in range(n_sets)]
     folds = []
-    for g in np.unique(groups[testable]):
-        names = "/".join(sorted(np.unique(station[(groups == g) & testable])))
-        for k, (in_block, near_block) in enumerate(blocks):
-            if k not in parities:
+    for j, b in enumerate(SEARCH_BLOCKS):
+        v = SEARCH_BLOCKS[(j + 1) % len(SEARCH_BLOCKS)]
+        for i, held in enumerate(sets):
+            if not (np.isin(groups, held) & testable & blocks[b]).any():
                 continue
-            folds.append((f"{names} {('even', 'odd')[k]} months", (groups != g) & ~near_block,
-                          (groups == g) & testable & in_block))
+            h = _validation_group(groups, testable, blocks[v], np.concatenate(sets[i + 1:] + sets[:i]))
+            out = np.isin(groups, held) | (groups == h)
+            label = (f"{_names(station, groups, testable, held)} block {b} "
+                     f"(val {_names(station, groups, testable, [h])} block {v})")
+            folds.append((label, ~out & outside, (groups == h) & testable & blocks[v],
+                          np.isin(groups, held) & testable & blocks[b]))
     return folds
 
 

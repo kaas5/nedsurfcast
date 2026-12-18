@@ -2,11 +2,11 @@
 Corrected spectra against the buoy measurements at every station
 ==================================================================
 
-Every station is a test station. Folds (scoring.station_group_folds): per station group two folds, on the even
-and on the odd ~monthly blocks; each trains without the group and without its test blocks (+-
-scoring.TEST_GAP_HOURS) and predicts the group inside its blocks: unseen stations in unseen months. Together
-every station is tested over the whole year. --months odd: only the folds on the odd blocks (the final
-evaluation after tuning on the even blocks with forecast/tune_cnn.py); --months even: only the even ones.
+Every station is a test station. Folds (scoring.holdout_folds): per station group and test block (the holdout
+blocks that are not reserved for the hyperparameter search, scoring.SEARCH_BLOCKS) one fold; it trains without
+the group (and without the validation group) outside its test and validation block (+- scoring.TEST_GAP_HOURS),
+stops early on the validation group in the next test block and predicts the group in its test block: unseen
+stations in unseen time. Together every station is tested in every test block.
 
 Score against the measurements: the normalised error (scoring, "nrmse")
 
@@ -18,7 +18,7 @@ model input) is scored the same way as the reference.
 Printed: nrmse per model with 95% bootstrap intervals over forecast runs, the RMSE and the Hm0 tables below;
 these twice, over all lead times (up to 120 h) and over lead times <= SHORT_HORIZON (72 h, to compare with the
 earlier models that were trained and scored up to 72 h only, as forecast/train_vs_gfs_point.py). Then the nrmse
-and the Hm0 RMSE per lead time. The same text is saved to fcfg.SPECTRUM_MODEL_DIR/buoys_results_<months>.txt, followed by the nrmse of every model per
+and the Hm0 RMSE per lead time. The same text is saved to fcfg.SPECTRUM_MODEL_DIR/buoys_results.txt, followed by the nrmse of every model per
 fold and station (to find problems at individual stations).
 
 Hm0 against GFS at every station: only two stations have a GFS point spectrum (forecast/train_vs_gfs_point.py),
@@ -29,7 +29,7 @@ measured Hm0 (scoring.band_hm0 over the buoy bins, as the Hm0 metric): bias, RMS
 lead time (in the same txt file). HTSGW integrates GFS's whole
 frequency range, the buoy Hm0 only 0.035-0.495 Hz; above 0.5 Hz there is little energy, mostly in very low seas.
 
-Run from anywhere with: python -m nedsurfcast.forecast.train_vs_buoys [--models NAME ...] [--months even|odd]
+Run from anywhere with: python -m nedsurfcast.forecast.train_vs_buoys [--models NAME ...]
 """
 
 from datetime import datetime
@@ -41,14 +41,11 @@ from nedsurfcast.forecast import config as fcfg
 from nedsurfcast.forecast.load_data import corrected_spectrum, load_data
 from nedsurfcast.forecast.models import MODELS, predict_folds
 from nedsurfcast.forecast.scoring import (BOOTSTRAP, EVAL_MIN_LEAD, SCORE_LEADS, SEED, band_hm0, bootstrap, by_lead,
-                                          formatted, score_table, setup_pandas, station_group_folds)
+                                          formatted, block_roles, holdout_folds, score_table, setup_pandas)
 
 RECONSTRUCTION = "GFS reconstruction"
 HTSGW = "GFS HTSGW"
 SHORT_HORIZON = 72          # h; also scored up to this lead time (the earlier models only had 72 h)
-
-
-MONTHS = {"all": (0, 1), "even": (0,), "odd": (1,)}
 
 
 # ---------------------------------------------------------------------------
@@ -105,13 +102,13 @@ def _hm0_formatted(t: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def run(models: dict = MODELS, months: str = "all"):
+def run(models: dict = MODELS):
     data = load_data()
     m = data["meta"]
     station = m["station"].to_numpy()
-    folds = station_group_folds(data, MONTHS[months])
-    print(f"{len(m)} spectra at {len(np.unique(station))} stations; {len(folds)} folds ({months} months); "
-          f"models: {list(models)}")
+    folds = holdout_folds(data)
+    print(f"{len(m)} spectra at {len(np.unique(station))} stations; {len(folds)} folds; models: {list(models)}\n"
+          f"{block_roles(m)}")
     pred = predict_folds(data, folds, models)
 
     scored = m["lead_hours"].to_numpy() >= EVAL_MIN_LEAD
@@ -162,7 +159,7 @@ def run(models: dict = MODELS, months: str = "all"):
         "Hm0 RMSE (m) per lead time:\n" + hm0_leads.map(lambda v: f"{v:.3f}").to_string()]))
 
     per_fold = []
-    for label, _, is_test in folds:
+    for label, *_, is_test in folds:
         t = score_table(sets, data, scored & is_test, "nrmse", by=station).reset_index()
         per_fold.append(t.rename(columns={"group": "station"}).assign(fold=label))
     per_fold = pd.concat(per_fold).set_index(["fold", "station", "spectrum"])
@@ -172,9 +169,9 @@ def run(models: dict = MODELS, months: str = "all"):
 
     out = fcfg.SPECTRUM_MODEL_DIR
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"buoys_results_{months}.txt"
+    path = out / "buoys_results.txt"
     header = (f"Corrected spectra against the buoys ({datetime.now():%Y-%m-%d %H:%M}), {len(folds)} folds "
-              f"({months} months), models: {list(models)}\n{scoring}\n\n")
+              f"(station group x test block), models: {list(models)}\n{block_roles(m)}\n{scoring}\n\n")
     per_fold_text = (f"Normalised error per fold and station, {next(iter(horizons))} (lower is better):\n"
                      + formatted(per_fold, "nrmse").to_string())
     path.write_text(header + text + "\n\n" + per_fold_text + "\n", encoding="utf-8")
@@ -187,7 +184,5 @@ if __name__ == "__main__":
 
     ap = argparse.ArgumentParser(description="Normalised error of the corrected spectra against the buoys")
     ap.add_argument("--models", nargs="+", choices=list(MODELS), help="subset of the models (default all)")
-    ap.add_argument("--months", choices=list(MONTHS), default="all",
-                    help="test blocks: all, or only the even / odd ones (odd: evaluation after tune_cnn.py)")
     args = ap.parse_args()
-    run({k: v for k, v in MODELS.items() if args.models is None or k in args.models}, args.months)
+    run({k: v for k, v in MODELS.items() if args.models is None or k in args.models})
